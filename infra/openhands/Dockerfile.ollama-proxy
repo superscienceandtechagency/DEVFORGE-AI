@@ -1,0 +1,10 @@
+FROM python:3.12-slim-bookworm
+
+RUN groupadd --gid 10001 devforge \
+    && useradd --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin devforge
+
+COPY infra/openhands/ollama_proxy.py /app/ollama_proxy.py
+WORKDIR /app
+USER 10001:10001
+EXPOSE 11434
+CMD ["python", "-u", "/app/ollama_proxy.py"]

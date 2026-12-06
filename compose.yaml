@@ -1,0 +1,149 @@
+services:
+  api:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    image: devforge-ai-api:local
+    environment:
+      DEVFORGE_DATA_DIR: ${DEVFORGE_CONTAINER_DATA_DIR:-/data}
+      DEVFORGE_CORS_ORIGINS: http://127.0.0.1:${DEVFORGE_WEB_PORT:-5173},http://localhost:${DEVFORGE_WEB_PORT:-5173}
+      DEVFORGE_AUTH_PASSWORD: ${DEVFORGE_AUTH_PASSWORD:?Set DEVFORGE_AUTH_PASSWORD to a local 32+ character secret}
+      DEVFORGE_SESSION_TTL_SECONDS: ${DEVFORGE_SESSION_TTL_SECONDS:-28800}
+      DEVFORGE_AUTH_COOKIE_SECURE: ${DEVFORGE_AUTH_COOKIE_SECURE:-false}
+      DEVFORGE_TASK_SUBMISSION_LIMIT: ${DEVFORGE_TASK_SUBMISSION_LIMIT:-10}
+      DEVFORGE_TASK_SUBMISSION_WINDOW_SECONDS: ${DEVFORGE_TASK_SUBMISSION_WINDOW_SECONDS:-3600}
+    volumes:
+      - devforge_data:/data
+    networks:
+      - local_app
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/api/v1/health', timeout=2).read()"
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+    restart: unless-stopped
+
+  openhands-worker:
+    build:
+      context: .
+      dockerfile: infra/openhands/Dockerfile
+    image: devforge-ai-openhands-worker:local
+    environment:
+      DEVFORGE_DATA_DIR: ${DEVFORGE_CONTAINER_DATA_DIR:-/data}
+      DEVFORGE_WORKER_ID: devforge-compose-worker
+      OPENHANDS_SUPPRESS_BANNER: "1"
+      OPENHANDS_TASK_TIMEOUT_SECONDS: ${OPENHANDS_TASK_TIMEOUT_SECONDS:-300}
+      LLM_MODEL: ${LLM_MODEL:-ollama/qwen2.5-coder:7b}
+      LLM_BASE_URL: ${LLM_BASE_URL:-http://ollama-proxy:11434}
+      LLM_API_KEY: ${LLM_API_KEY:-local-ollama}
+      OPENHANDS_SERVER_IMAGE: ${OPENHANDS_SERVER_IMAGE:-ghcr.io/openhands/agent-server@sha256:72fb930d1a1a5395263241dd5996827f544cadf91fda6fa1e03c465110ceb043}
+      DEVFORGE_AGENT_NETWORK: devforge-agent-runtime
+      DEVFORGE_OLLAMA_PROXY_URL: http://ollama-proxy:11434
+    volumes:
+      - devforge_data:/data
+      - /var/run/docker.sock:/var/run/docker.sock
+    user: "10001:10001"
+    group_add:
+      - ${DOCKER_GID:-1003}
+    networks:
+      - local_app
+      - runtime_egress
+      - agent_runtime
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import datetime,sqlite3; c=sqlite3.connect('/data/devforge.sqlite3'); r=c.execute(\"SELECT 1 FROM worker_heartbeats WHERE worker_id='devforge-compose-worker' AND status IN ('ready','busy') AND heartbeat_at >= ?\", ((datetime.datetime.now(datetime.timezone.utc)-datetime.timedelta(seconds=15)).isoformat(),)).fetchone(); raise SystemExit(0 if r else 1)"
+      interval: 5s
+      timeout: 3s
+      retries: 3
+      start_period: 30s
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 30s
+
+  ollama-proxy:
+    build:
+      context: .
+      dockerfile: infra/openhands/Dockerfile.ollama-proxy
+    image: devforge-ai-ollama-proxy:local
+    environment:
+      OLLAMA_UPSTREAM_URL: http://host.docker.internal:11434
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks:
+      - runtime_egress
+      - agent_runtime
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+    init: true
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    image: devforge-ai-frontend:local
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${DEVFORGE_WEB_PORT:-5173}:8080"
+    networks:
+      - local_app
+      - frontend_ingress
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+      - /var/cache/nginx:size=16m,mode=1777
+      - /var/run:size=4m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/ || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+    restart: unless-stopped
+
+networks:
+  local_app:
+    internal: true
+  frontend_ingress:
+    driver: bridge
+  runtime_egress:
+    driver: bridge
+  agent_runtime:
+    name: devforge-agent-runtime
+    internal: true
+
+volumes:
+  devforge_data:
