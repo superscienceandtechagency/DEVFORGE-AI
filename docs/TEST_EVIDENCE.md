@@ -328,3 +328,14 @@ Documentation and installed-source inspection are research evidence, not proof t
 | Private GitHub | No `GITHUB_TOKEN` or `GH_TOKEN` configured | Private auth, repository listing, permission-denied, and clone success are not claimed |
 | Secret scan | Tracked-file credential pattern scan plus environment presence check | No hardcoded credential/private-key pattern found in tracked source |
 | Browser Use | Architecture/documentation review | Explicitly deferred; no POC or working browser automation claim |
+
+## GitHub Actions failure remediation (2026-12-10)
+
+| Check | Evidence | Result | Remaining limitation |
+|---|---|---|---|
+| Original failing run | GitHub Actions run `48543577220` (`8f38f4880d55e5e04f6e54f5f17cc6c4cb4832d8`) | Backend launcher test could not serve Vite because the backend job had not installed frontend dependencies. Docker Compose stopped at required `DEVFORGE_AUTH_PASSWORD` interpolation. | The original run remains failed; the updated workflow must be confirmed by a new remote run. |
+| Backend and lint | `cd backend && uv run pytest && uv run ruff check devforge_api tests` | **75 passed**; Ruff passed. | — |
+| Frontend gates | `cd frontend && npm test && npm run typecheck && npm run lint && npm run build` | **15 passed**; typecheck, ESLint, and production build passed. | — |
+| Docker image builds | `docker build` for backend, frontend, OpenHands worker, and Ollama proxy images | All four images built successfully. | CI builds the worker image, but does not start the model-dependent worker service. |
+| Compose smoke | Isolated project; API, frontend, and Ollama proxy started healthy. Frontend `/` and proxied `/api/v1/health` returned HTTP 200. | Passed; the project-scoped Compose volume and containers were cleaned up. | Live OpenHands inference is not part of this CI smoke test; it requires Ollama and the configured model. |
+| Compose/workflow validation | `docker compose config --quiet`; `git diff --check` | Passed. `actionlint` was not installed locally; the post-push GitHub Actions run remains the authoritative workflow validation. | Awaiting remote CI verification. |

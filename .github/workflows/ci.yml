@@ -31,6 +31,17 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci
+
       - name: Install backend dependencies
         working-directory: backend
         run: uv sync --frozen --extra dev
@@ -101,7 +112,7 @@ jobs:
           cache-to: type=gha,mode=max,scope=backend
 
       - name: Build frontend image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: ./frontend
           file: ./frontend/Dockerfile
@@ -111,11 +122,38 @@ jobs:
           cache-from: type=gha,scope=frontend
           cache-to: type=gha,mode=max,scope=frontend
 
-      - name: Start Compose stack and wait for health checks
-        run: docker compose up --no-build --detach --wait
+      - name: Build OpenHands worker image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ./infra/openhands/Dockerfile
+          push: false
+          load: true
+          tags: devforge-ai-openhands-worker:local
+          cache-from: type=gha,scope=openhands-worker
+          cache-to: type=gha,mode=max,scope=openhands-worker
+
+      - name: Build Ollama proxy image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ./infra/openhands/Dockerfile.ollama-proxy
+          push: false
+          load: true
+          tags: devforge-ai-ollama-proxy:local
+          cache-from: type=gha,scope=ollama-proxy
+          cache-to: type=gha,mode=max,scope=ollama-proxy
+
+      - name: Generate ephemeral Compose test password
+        run: echo "DEVFORGE_AUTH_PASSWORD=$(openssl rand -hex 32)" >> "$GITHUB_ENV"
+
+      - name: Start Compose smoke-test services and wait for health checks
+        run: docker compose up --no-build --detach --wait api frontend ollama-proxy
 
       - name: Smoke-test frontend
-        run: curl --fail --retry 10 --retry-connrefused --retry-delay 2 http://127.0.0.1:5173/
+        run: |
+          curl --fail --retry 10 --retry-connrefused --retry-delay 2 http://127.0.0.1:5173/
+          curl --fail --retry 10 --retry-connrefused --retry-delay 2 http://127.0.0.1:5173/api/v1/health
 
       - name: Show Compose status
         if: always()
