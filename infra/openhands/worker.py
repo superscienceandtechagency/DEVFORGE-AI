@@ -6,6 +6,8 @@ import os
 import platform
 import re
 import secrets
+import shlex
+import shutil
 import signal
 import socket
 import subprocess
@@ -249,6 +251,8 @@ class OpenHandsWorker:
         self.store.reconcile_artifact_promotions()
         self.store.reconcile_stale_task_leases()
         self.store.heartbeat_worker(self.worker_id, status="ready")
+        self._process_approved_patch_application()
+        self._process_verification_requests()
         lease_ttl = max(30, self.task_timeout_seconds)
         task = self.store.claim_next_queued_task(
             worker_id=self.worker_id,
@@ -320,6 +324,174 @@ class OpenHandsWorker:
             status = "stopping" if self.stop_requested.is_set() else "ready"
             self.store.heartbeat_worker(self.worker_id, status=status)
         return self.store.get_task(task.id)
+
+    def _process_approved_patch_application(self) -> None:
+        for patch in self.store.list_worker_pending_patches():
+            root = self.store.get_workspace_directory(patch.workspace_id)
+            root_resolved = root.resolve(strict=True)
+            changed_files: list[str] = []
+            for match in re.finditer(
+                r"^diff --git a/(.+) b/(.+)$",
+                patch.diff_text,
+                flags=re.MULTILINE,
+            ):
+                relative = match.group(2)
+                if (
+                    relative.startswith("/")
+                    or ".." in PurePosixPath(relative).parts
+                    or "\x00" in relative
+                    or "\\" in relative
+                ):
+                    self.store.mark_patch_application_failed(
+                        patch.id,
+                        self.worker_id,
+                        "Patch contains an unsafe workspace path",
+                    )
+                    break
+                target = (root_resolved / PurePosixPath(relative)).resolve(strict=False)
+                if not target.is_relative_to(root_resolved):
+                    self.store.mark_patch_application_failed(
+                        patch.id,
+                        self.worker_id,
+                        "Patch target escapes the managed workspace",
+                    )
+                    break
+                if target.exists() and target.is_symlink():
+                    self.store.mark_patch_application_failed(
+                        patch.id,
+                        self.worker_id,
+                        "Patch target is a symlink",
+                    )
+                    break
+                changed_files.append(relative)
+            else:
+                if not changed_files:
+                    self.store.mark_patch_application_failed(
+                        patch.id,
+                        self.worker_id,
+                        "Patch contains no bounded file changes",
+                    )
+                    continue
+                try:
+                    check = subprocess.run(
+                        ["git", "-C", str(root_resolved), "apply", "--check", "-"],
+                        input=patch.diff_text,
+                        check=False,
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                    )
+                    if check.returncode != 0:
+                        raise RuntimeError(
+                            f"Patch preflight failed: {check.stderr.strip()[:500]}"
+                        )
+                    applied = subprocess.run(
+                        ["git", "-C", str(root_resolved), "apply", "-"],
+                        input=patch.diff_text,
+                        check=False,
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                    )
+                    if applied.returncode != 0:
+                        raise RuntimeError(
+                            f"Patch application failed: {applied.stderr.strip()[:500]}"
+                        )
+                    self.store.mark_patch_applied(
+                        patch.id,
+                        self.worker_id,
+                        changed_files,
+                    )
+                except (OSError, subprocess.SubprocessError, RuntimeError) as error:
+                    self.store.mark_patch_application_failed(
+                        patch.id,
+                        self.worker_id,
+                        type(error).__name__ + ": " + str(error),
+                    )
+
+    def _process_verification_requests(self) -> None:
+        allowlist = {
+            "pytest",
+            "python",
+            "python3",
+            "npm",
+            "npx",
+            "git",
+            "ruff",
+        }
+        for request in self.store.list_pending_verification_requests():
+            if not self.store.mark_verification_request_running(request["id"]):
+                continue
+            patch = self.store.get_patch(UUID(request["patch_id"]))
+            root = self.store.get_workspace_directory(patch.workspace_id)
+            root_resolved = root.resolve(strict=True)
+            try:
+                argv = shlex.split(request["command"])
+                if not argv or argv[0] not in allowlist:
+                    raise PermissionError(
+                        "Verification command is outside the approved allowlist"
+                    )
+                executable = (
+                    sys.executable
+                    if argv[0] in {"python", "python3"}
+                    else shutil.which(argv[0])
+                )
+                if executable is None:
+                    raise RuntimeError("Verification executable is unavailable")
+                argv[0] = executable
+                started = time.monotonic()
+                try:
+                    result = subprocess.run(
+                        argv,
+                        cwd=root_resolved,
+                        check=False,
+                        capture_output=True,
+                        text=True,
+                        timeout=600,
+                        env={
+                            "PATH": os.environ.get("PATH", ""),
+                            "HOME": os.environ.get("HOME", ""),
+                            "LANG": "C.UTF-8",
+                            "LC_ALL": "C.UTF-8",
+                        },
+                    )
+                    duration = time.monotonic() - started
+                    status_name = "PASS" if result.returncode == 0 else "FAIL"
+                    output = (
+                        f"duration_seconds={duration:.3f}\n"
+                        f"stdout:\n{result.stdout}\n"
+                        f"stderr:\n{result.stderr}"
+                    )
+                    self.store.record_verification(
+                        patch.id,
+                        status_name,
+                        request["command"],
+                        result.returncode,
+                        output[:100_000],
+                        worker_id=self.worker_id,
+                    )
+                except subprocess.TimeoutExpired as error:
+                    stdout = error.stdout.decode() if isinstance(error.stdout, bytes) else (error.stdout or "")
+                    stderr = error.stderr.decode() if isinstance(error.stderr, bytes) else (error.stderr or "")
+                    self.store.record_verification(
+                        patch.id,
+                        "TIMEOUT",
+                        request["command"],
+                        None,
+                        f"stdout:\n{stdout}\nstderr:\n{stderr}",
+                        worker_id=self.worker_id,
+                    )
+            except (OSError, subprocess.SubprocessError, RuntimeError, PermissionError) as error:
+                self.store.record_verification(
+                    patch.id,
+                    "BLOCKED",
+                    request["command"],
+                    None,
+                    f"{type(error).__name__}: {error!s}",
+                    worker_id=self.worker_id,
+                )
+            finally:
+                self.store.mark_verification_request_finished(request["id"])
 
     def _cleanup_expired_agent_servers(self) -> None:
         import docker

@@ -5,7 +5,10 @@ ENV UV_COMPILE_BYTECODE=1 \
     UV_PROJECT_ENVIRONMENT=/app/.venv
 
 WORKDIR /app
-RUN pip install --no-cache-dir uv==0.12.19
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends git \
+    && rm -rf /var/lib/apt/lists/* \
+    && pip install --no-cache-dir uv==0.12.19
 COPY pyproject.toml uv.lock ./
 RUN uv sync --frozen --no-dev --no-install-project
 
@@ -18,7 +21,10 @@ ENV PATH="/app/.venv/bin:${PATH}" \
 WORKDIR /app
 COPY --from=dependencies /app/.venv /app/.venv
 COPY devforge_api ./devforge_api
-RUN groupadd --gid 10001 devforge \
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends git \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 10001 devforge \
     && useradd --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin devforge \
     && mkdir -p /data/workspaces \
     && chown -R 10001:10001 /data

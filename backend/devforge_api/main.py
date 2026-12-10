@@ -2,9 +2,13 @@ from __future__ import annotations
 
 import json
 import logging
+import shutil
 import sqlite3
 import time
+import urllib.error
+import urllib.request
 from contextlib import asynccontextmanager
+from pathlib import Path
 from uuid import UUID, uuid4
 
 from fastapi import FastAPI, HTTPException, Request, Response, status
@@ -17,7 +21,12 @@ from devforge_api.auth import (
     AuthService,
 )
 from devforge_api.config import Settings
-from devforge_api.github import github_branches, github_repositories, github_status
+from devforge_api.github import (
+    clone_github_repository,
+    github_branches,
+    github_repositories,
+    github_status,
+)
 from devforge_api.models import (
     Approval,
     ApprovalCreate,
@@ -28,13 +37,26 @@ from devforge_api.models import (
     AuditEvent,
     AuthLogin,
     AuthStatus,
+    ComponentHealth,
     GitHubBranch,
+    GitHubCloneRequest,
     GitHubRepository,
     GitHubStatus,
+    Investigation,
+    InvestigationCreate,
+    PatchApproval,
+    PatchCreate,
+    PatchRevision,
+    RepositoryAssociation,
+    RepositoryAssociationCreate,
     ServiceStatus,
     Task,
     TaskCancel,
     TaskCreate,
+    VerificationCreate,
+    VerificationRequest,
+    VerificationRequestCreate,
+    VerificationResult,
     Workspace,
     WorkspaceCreate,
 )
@@ -224,10 +246,71 @@ def create_app(
     @app.get("/api/v1/health", response_model=ServiceStatus, tags=["system"])
     def health(request: Request) -> ServiceStatus:
         availability = request.app.state.runtime.availability()
+        store: Store = request.app.state.store
+        database_ok = store.database_is_available()
+
+        ollama_status = "unavailable"
+        ollama_detail = "Ollama proxy did not respond"
+        try:
+            with urllib.request.urlopen(
+                "http://ollama-proxy:11434/api/tags",
+                timeout=2,
+            ) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+            models = payload.get("models", []) if isinstance(payload, dict) else []
+            model_names = {
+                str(model.get("name"))
+                for model in models
+                if isinstance(model, dict) and model.get("name")
+            }
+            if "qwen2.5-coder:7b" in model_names:
+                ollama_status = "available"
+                ollama_detail = "Ollama proxy reports qwen2.5-coder:7b"
+            else:
+                ollama_detail = "qwen2.5-coder:7b was not reported"
+        except (OSError, TimeoutError, urllib.error.URLError, json.JSONDecodeError):
+            pass
+
+        worker_available = store.worker_is_available()
+        github_status_payload = github_status()
+        github_connected = bool(github_status_payload.get("connected"))
+        active_count = store.active_execution_count()
         return ServiceStatus(
             status="ok",
             agent=availability,
             browser_use="deferred",
+            database=ComponentHealth(
+                status="available" if database_ok else "unavailable",
+                detail=(
+                    "SQLite integrity check passed"
+                    if database_ok
+                    else "SQLite integrity check failed"
+                ),
+            ),
+            ollama=ComponentHealth(
+                status=ollama_status,
+                detail=ollama_detail,
+            ),
+            openhands=ComponentHealth(
+                status="available" if worker_available else "unavailable",
+                detail=(
+                    "Fresh worker heartbeat"
+                    if worker_available
+                    else "No fresh worker heartbeat"
+                ),
+            ),
+            github=ComponentHealth(
+                status="connected" if github_connected else "unavailable",
+                detail=(
+                    None
+                    if github_connected
+                    else str(github_status_payload.get("reason") or "Not connected")
+                ),
+            ),
+            execution=ComponentHealth(
+                status="active" if active_count else "idle",
+                detail=f"{active_count} active task(s)",
+            ),
         )
 
     @app.get("/api/v1/auth/session", response_model=AuthStatus, tags=["authentication"])
@@ -418,7 +501,9 @@ def create_app(
     ) -> Approval:
         try:
             approval = request.app.state.store.decide_approval(
-                approval_id, body.decision
+                approval_id,
+                body.decision,
+                actor="authenticated-local-operator",
             )
         except ValueError as error:
             raise HTTPException(status_code=409, detail=str(error)) from error
@@ -463,6 +548,247 @@ def create_app(
         if artifact is None:
             raise HTTPException(status_code=404, detail="Artifact not found")
         return artifact
+
+    @app.post(
+        "/api/v1/investigations",
+        response_model=Investigation,
+        status_code=status.HTTP_201_CREATED,
+        tags=["investigations"],
+    )
+    def create_investigation(body: InvestigationCreate) -> Investigation:
+        try:
+            return app.state.store.create_investigation(
+                body.workspace_id,
+                body.title.strip(),
+                body.description.strip(),
+            )
+        except LookupError as error:
+            raise HTTPException(status_code=404, detail=str(error)) from error
+        except (OSError, sqlite3.Error, ValueError) as error:
+            raise HTTPException(
+                status_code=500,
+                detail="Investigation could not be persisted",
+            ) from error
+
+    @app.get(
+        "/api/v1/investigations",
+        response_model=list[Investigation],
+        tags=["investigations"],
+    )
+    def list_investigations(workspace_id: UUID | None = None) -> list[Investigation]:
+        return app.state.store.list_investigations(workspace_id)
+
+    @app.post(
+        "/api/v1/workspaces/{workspace_id}/repositories",
+        response_model=RepositoryAssociation,
+        status_code=status.HTTP_201_CREATED,
+        tags=["repositories"],
+    )
+    def associate_repository(
+        workspace_id: UUID,
+        body: RepositoryAssociationCreate,
+    ) -> RepositoryAssociation:
+        try:
+            return app.state.store.associate_repository(
+                workspace_id,
+                body.full_name.strip(),
+                body.default_branch.strip(),
+                body.branch.strip(),
+            )
+        except LookupError as error:
+            raise HTTPException(status_code=404, detail=str(error)) from error
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+
+    @app.get(
+        "/api/v1/workspaces/{workspace_id}/repositories",
+        response_model=list[RepositoryAssociation],
+        tags=["repositories"],
+    )
+    def list_repository_associations(workspace_id: UUID) -> list[RepositoryAssociation]:
+        if app.state.store.get_workspace(workspace_id) is None:
+            raise HTTPException(status_code=404, detail="Workspace not found")
+        return app.state.store.list_repository_associations(workspace_id)
+
+    @app.post(
+        "/api/v1/tasks/{task_id}/patches",
+        response_model=PatchRevision,
+        status_code=status.HTTP_201_CREATED,
+        tags=["patches"],
+    )
+    def create_patch(task_id: UUID, body: PatchCreate) -> PatchRevision:
+        try:
+            return app.state.store.create_patch(
+                task_id,
+                body.base_revision,
+                body.diff_text,
+            )
+        except LookupError as error:
+            raise HTTPException(status_code=404, detail=str(error)) from error
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+
+    @app.get(
+        "/api/v1/tasks/{task_id}/patches",
+        response_model=list[PatchRevision],
+        tags=["patches"],
+    )
+    def list_patches(task_id: UUID) -> list[PatchRevision]:
+        if app.state.store.get_task(task_id) is None:
+            raise HTTPException(status_code=404, detail="Task not found")
+        return app.state.store.list_patches(task_id)
+
+    @app.post(
+        "/api/v1/patches/{patch_id}/approval",
+        response_model=PatchRevision,
+        tags=["patches"],
+    )
+    def approve_patch(
+        patch_id: UUID,
+        body: PatchApproval,
+        request: Request,
+    ) -> PatchRevision:
+        try:
+            return app.state.store.approve_patch(
+                patch_id,
+                body.decision.value,
+                actor="authenticated-local-operator",
+            )
+        except LookupError as error:
+            raise HTTPException(status_code=404, detail=str(error)) from error
+        except ValueError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+
+    @app.post(
+        "/api/v1/patches/{patch_id}/apply",
+        response_model=PatchRevision,
+        tags=["patches"],
+        status_code=status.HTTP_202_ACCEPTED,
+    )
+    def apply_patch(patch_id: UUID) -> PatchRevision:
+        try:
+            return app.state.store.apply_patch(patch_id)
+        except LookupError as error:
+            raise HTTPException(status_code=404, detail=str(error)) from error
+        except PermissionError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        except ValueError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        except RuntimeError as error:
+            raise HTTPException(status_code=503, detail=str(error)) from error
+
+    @app.post(
+        "/api/v1/patches/{patch_id}/verifications/request",
+        response_model=VerificationRequest,
+        status_code=status.HTTP_202_ACCEPTED,
+        tags=["verification"],
+    )
+    def request_verification(
+        patch_id: UUID,
+        body: VerificationRequestCreate,
+    ) -> VerificationRequest:
+        try:
+            request = app.state.store.create_verification_request(
+                patch_id,
+                body.command,
+            )
+            return VerificationRequest.model_validate(request)
+        except LookupError as error:
+            raise HTTPException(status_code=404, detail=str(error)) from error
+        except ValueError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+
+    @app.post(
+        "/api/v1/patches/{patch_id}/verifications",
+        response_model=VerificationResult,
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        tags=["verification"],
+    )
+    def record_verification(
+        patch_id: UUID,
+        body: VerificationCreate,
+    ) -> VerificationResult:
+        raise HTTPException(
+            status_code=503,
+            detail="Verification results can only be recorded by the trusted worker.",
+        )
+
+    @app.get(
+        "/api/v1/patches/{patch_id}/verifications",
+        response_model=list[VerificationResult],
+        tags=["verification"],
+    )
+    def list_verifications(patch_id: UUID) -> list[VerificationResult]:
+        try:
+            results = app.state.store.list_verifications(patch_id)
+        except LookupError as error:
+            raise HTTPException(status_code=404, detail=str(error)) from error
+        trusted_results = [
+            result
+            for result in results
+            if result.source_actor == "trusted-worker"
+        ]
+        if results and not trusted_results:
+            raise HTTPException(
+                status_code=503,
+                detail="Stored verification results cannot be trusted.",
+            )
+        return trusted_results
+
+    @app.post(
+        "/api/v1/github/repositories/{owner}/{repo}/clone",
+        response_model=RepositoryAssociation,
+        tags=["github"],
+    )
+    def clone_repository(
+        owner: str,
+        repo: str,
+        body: GitHubCloneRequest,
+    ) -> RepositoryAssociation:
+        staging: Path | None = None
+        completed = False
+        try:
+            workspace = app.state.store.get_workspace(body.workspace_id)
+            if workspace is None:
+                raise LookupError("Workspace not found")
+            workspace_directory = app.state.store.get_workspace_directory(body.workspace_id)
+            target = workspace_directory / "repositories" / repo
+            if target.resolve().parent.parent != workspace_directory.resolve():
+                raise ValueError("Clone target escapes the managed workspace")
+            target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if target.exists():
+                raise FileExistsError("Repository destination already exists")
+            staging = target.parent / f".{repo}.clone-{uuid4().hex}"
+            clone_github_repository(owner, repo, body.branch, staging)
+            if target.exists():
+                raise FileExistsError("Repository destination already exists")
+            staging.rename(target)
+            completed = True
+            app.state.store.associate_repository(
+                body.workspace_id,
+                f"{owner}/{repo}",
+                body.branch,
+                body.branch,
+            )
+            return app.state.store.set_repository_local_path(
+                body.workspace_id,
+                f"{owner}/{repo}",
+                target,
+            )
+        except LookupError as error:
+            raise HTTPException(status_code=404, detail=str(error)) from error
+        except (ValueError, FileExistsError) as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+        except TimeoutError as error:
+            raise HTTPException(status_code=504, detail=str(error)) from error
+        except RuntimeError as error:
+            raise HTTPException(status_code=502, detail=str(error)) from error
+        finally:
+            if not completed and staging is not None:
+                if staging.is_symlink():
+                    staging.unlink()
+                elif staging.exists():
+                    shutil.rmtree(staging)
 
     @app.get("/api/v1/github/status", response_model=GitHubStatus, tags=["github"])
     def github_connection_status() -> GitHubStatus:

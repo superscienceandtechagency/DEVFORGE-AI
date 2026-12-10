@@ -40,10 +40,20 @@ class AgentAvailability(BaseModel):
     reason: str | None = None
 
 
+class ComponentHealth(BaseModel):
+    status: str
+    detail: str | None = None
+
+
 class ServiceStatus(BaseModel):
     status: str
     agent: AgentAvailability
     browser_use: str = "deferred"
+    database: ComponentHealth
+    ollama: ComponentHealth
+    openhands: ComponentHealth
+    github: ComponentHealth
+    execution: ComponentHealth
 
 
 class AuthLogin(BaseModel):
@@ -178,3 +188,93 @@ class GitHubRepository(BaseModel):
 class GitHubBranch(BaseModel):
     name: str
     protected: bool
+
+
+class GitHubCloneRequest(BaseModel):
+    workspace_id: UUID
+    branch: str = Field(default="main", max_length=100)
+
+
+class RepositoryAssociationCreate(BaseModel):
+    full_name: str = Field(min_length=3, max_length=200)
+    default_branch: str = Field(default="main", max_length=100)
+    branch: str = Field(default="main", max_length=100)
+
+
+class RepositoryAssociation(BaseModel):
+    id: UUID
+    workspace_id: UUID
+    full_name: str
+    default_branch: str
+    branch: str
+    local_path: str | None
+    created_at: datetime
+
+
+class InvestigationCreate(BaseModel):
+    workspace_id: UUID
+    title: str = Field(min_length=1, max_length=200)
+    description: str = Field(min_length=1, max_length=10_000)
+
+
+class Investigation(BaseModel):
+    id: UUID
+    workspace_id: UUID
+    title: str
+    description: str
+    status: str
+    created_at: datetime
+    updated_at: datetime
+
+
+class PatchCreate(BaseModel):
+    base_revision: str = Field(min_length=1, max_length=128)
+    diff_text: str = Field(min_length=1, max_length=5_000_000)
+
+
+class PatchRevision(BaseModel):
+    id: UUID
+    task_id: UUID
+    workspace_id: UUID
+    base_revision: str
+    sha256: str
+    diff_text: str
+    approval_status: str
+    approved_by: str | None
+    approved_at: datetime | None
+    applied_status: str
+    created_at: datetime
+
+
+class PatchApproval(BaseModel):
+    decision: ApprovalStatus
+
+
+class VerificationResult(BaseModel):
+    id: UUID
+    patch_id: UUID
+    status: str
+    command: str
+    exit_code: int | None
+    output: str | None
+    source_actor: str = "untrusted-store"
+    created_at: datetime
+
+
+class VerificationCreate(BaseModel):
+    status: str = Field(pattern=r"^(PASS|FAIL|TIMEOUT|CANCELLED|BLOCKED)$")
+    command: str = Field(min_length=1, max_length=2000)
+    exit_code: int | None = Field(default=None, ge=-128, le=255)
+    output: str | None = Field(default=None, max_length=100_000)
+
+
+class VerificationRequestCreate(BaseModel):
+    command: str = Field(min_length=1, max_length=2000)
+
+
+class VerificationRequest(BaseModel):
+    id: str
+    patch_id: str
+    command: str
+    status: str
+    created_at: str

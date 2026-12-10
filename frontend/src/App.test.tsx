@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import App from "./App";
+import App, { countActiveExecutions } from "./App";
+import type { Task } from "./api";
 
 const health = {
   status: "ok",
@@ -23,6 +24,7 @@ function response(data: unknown, ok = true) {
 
 describe("DEVFORGE application", () => {
   afterEach(() => {
+    window.history.replaceState({}, "", "/");
     cleanup();
   });
 
@@ -48,11 +50,84 @@ describe("DEVFORGE application", () => {
     expect(screen.getAllByText(/No recent healthy OpenHands worker heartbeat/).length).toBeGreaterThan(0);
   });
 
+  it("does not count a review task as an actively running execution", () => {
+    const reviewTask: Task = {
+      id: "f73bf9d0-1a71-4712-b2dc-edea35d4b281",
+      workspace_id: "00000000-0000-0000-0000-000000000001",
+      prompt: "Review-only task",
+      status: "review",
+      outcome: "Verified",
+      error: null,
+      created_at: "2026-12-10T04:11:32Z",
+      updated_at: "2026-12-10T04:17:44Z",
+      events: [],
+    };
+    expect(countActiveExecutions([reviewTask])).toBe(0);
+  });
+
+  it("preserves a direct GitHub route on browser refresh", async () => {
+    window.history.replaceState({}, "", "/github");
+    render(<App />);
+    expect(await screen.findByRole("heading", { name: "GitHub" })).toBeInTheDocument();
+  });
+
+  it("shows a not-found page for an unknown protected route", async () => {
+    window.history.replaceState({}, "", "/does-not-exist");
+    render(<App />);
+    expect(await screen.findByRole("heading", { name: "Page not found" })).toBeInTheDocument();
+  });
+
+  it("renders the dashboard without waiting for GitHub discovery", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL) => {
+        const path = String(input);
+        if (path.endsWith("/auth/session")) return response({ authenticated: true });
+        if (path.endsWith("/health")) return response(health);
+        if (path.endsWith("/workspaces")) return response([]);
+        if (path.endsWith("/approvals")) return response([]);
+        if (path.endsWith("/tasks")) return response([]);
+        if (path.endsWith("/github/status") || path.endsWith("/github/repositories")) {
+          return new Promise<Response>(() => {});
+        }
+        return response([]);
+      }),
+    );
+    render(<App />);
+
+    expect(await screen.findByRole("heading", { name: "Build with control." })).toBeInTheDocument();
+  });
+
   it("shows a clear offline state when the API cannot be reached", async () => {
     vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("fetch failed")));
     render(<App />);
     expect(await screen.findByText("Backend is offline")).toBeInTheDocument();
     expect(screen.getByText(/Nothing is simulated/)).toBeInTheDocument();
+  });
+
+  it("associates login errors with the password field for assistive technology", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL) => {
+        const path = String(input);
+        if (path.endsWith("/auth/session")) return response({ authenticated: false });
+        if (path.endsWith("/auth/login")) {
+          return Promise.resolve({
+            ok: false,
+            status: 401,
+            json: () => Promise.resolve({ detail: "Invalid password" }),
+          } as Response);
+        }
+        return response({ detail: "Not found" }, false);
+      }),
+    );
+    render(<App />);
+    const password = await screen.findByLabelText("Password");
+    fireEvent.change(password, { target: { value: "wrong-password" } });
+    fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Invalid password");
+    expect(password).toHaveAttribute("aria-invalid", "true");
+    expect(password).toHaveAttribute("aria-describedby", "login-error");
   });
 
   it("requires a local operator login before loading the application", async () => {
@@ -259,6 +334,59 @@ describe("DEVFORGE application", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Preview" }));
     expect(await screen.findByText("<not executable>")).toBeInTheDocument();
     expect(screen.getByText("<not executable>").tagName).toBe("PRE");
+  });
+
+  it("shows verification provenance failures instead of an empty success state", async () => {
+    const task = {
+      id: "task-verification",
+      workspace_id: "workspace-1",
+      prompt: "Review verification",
+      status: "review",
+      outcome: null,
+      error: null,
+      created_at: "2026-01-01T00:00:00Z",
+      updated_at: "2026-01-01T00:00:00Z",
+      events: [],
+    };
+    const patch = {
+      id: "patch-1",
+      task_id: task.id,
+      workspace_id: task.workspace_id,
+      base_revision: "HEAD",
+      sha256: "digest",
+      diff_text: "diff",
+      approval_status: "pending",
+      approved_by: null,
+      approved_at: null,
+      applied_status: "not_applied",
+      created_at: task.created_at,
+    };
+    const fetchMock = vi.fn((input: RequestInfo | URL) => {
+      const path = String(input);
+      if (path.endsWith("/auth/session")) return response({ authenticated: true });
+      if (path.endsWith("/health")) return response(health);
+      if (path.endsWith("/workspaces")) return response([]);
+      if (path.endsWith("/tasks")) return response([task]);
+      if (path.endsWith(`/tasks/${task.id}`)) return response(task);
+      if (path.endsWith(`/tasks/${task.id}/artifacts`)) return response([]);
+      if (path.endsWith(`/tasks/${task.id}/patches`)) return response([patch]);
+      if (path.endsWith(`/patches/${patch.id}/verifications`)) {
+        return response({ detail: "Stored verification results cannot be trusted." }, false);
+      }
+      if (path.endsWith("/approvals")) return response([]);
+      return response({ detail: "Not found" }, false);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(<App />);
+    expect(await screen.findByText("OpenHands worker is unavailable")).toBeInTheDocument();
+    fireEvent.click(screen.getAllByRole("button", { name: /Task history/ })[0]);
+    fireEvent.click(await screen.findByRole("button", { name: task.prompt }));
+    fireEvent.click(screen.getAllByRole("button", { name: "Verification" })[0]);
+
+    expect(
+      await screen.findByText("Stored verification results cannot be trusted."),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("No verification evidence")).not.toBeInTheDocument();
   });
 
   it("shows honest read-only GitHub connection status", async () => {

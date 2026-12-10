@@ -19,9 +19,13 @@ from devforge_api.models import (
     Artifact,
     ArtifactPreview,
     AuditEvent,
+    Investigation,
+    PatchRevision,
+    RepositoryAssociation,
     Task,
     TaskEvent,
     TaskStatus,
+    VerificationResult,
     Workspace,
 )
 
@@ -159,6 +163,76 @@ MIGRATIONS: tuple[tuple[str, ...], ...] = (
     ),
     (
         "ALTER TABLE tasks ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0",
+    ),
+    (
+        """CREATE TABLE IF NOT EXISTS repository_associations (
+            id TEXT PRIMARY KEY,
+            workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+            full_name TEXT NOT NULL,
+            default_branch TEXT NOT NULL,
+            branch TEXT NOT NULL,
+            local_path TEXT,
+            created_at TEXT NOT NULL,
+            UNIQUE(workspace_id, full_name)
+        )""",
+    ),
+    (
+        """CREATE TABLE IF NOT EXISTS investigations (
+            id TEXT PRIMARY KEY,
+            workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+            title TEXT NOT NULL,
+            description TEXT NOT NULL,
+            status TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )""",
+        """CREATE TABLE IF NOT EXISTS investigation_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            investigation_id TEXT NOT NULL REFERENCES investigations(id),
+            kind TEXT NOT NULL,
+            message TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        )""",
+    ),
+    (
+        """CREATE TABLE IF NOT EXISTS patch_revisions (
+            id TEXT PRIMARY KEY,
+            task_id TEXT NOT NULL REFERENCES tasks(id),
+            workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+            base_revision TEXT NOT NULL,
+            sha256 TEXT NOT NULL,
+            diff_text TEXT NOT NULL,
+            approval_status TEXT NOT NULL,
+            approved_by TEXT,
+            approved_at TEXT,
+            applied_status TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            UNIQUE(task_id, sha256)
+        )""",
+        """CREATE TABLE IF NOT EXISTS verification_results (
+            id TEXT PRIMARY KEY,
+            patch_id TEXT NOT NULL REFERENCES patch_revisions(id),
+            status TEXT NOT NULL,
+            command TEXT NOT NULL,
+            exit_code INTEGER,
+            output TEXT,
+            created_at TEXT NOT NULL
+        )""",
+    ),
+    (
+        """CREATE TABLE IF NOT EXISTS verification_requests (
+            id TEXT PRIMARY KEY,
+            patch_id TEXT NOT NULL REFERENCES patch_revisions(id),
+            command TEXT NOT NULL,
+            status TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        )""",
+        "CREATE INDEX IF NOT EXISTS verification_requests_status_created "
+        "ON verification_requests(status, created_at)",
+    ),
+    (
+        "ALTER TABLE verification_results "
+        "ADD COLUMN source_actor TEXT NOT NULL DEFAULT 'untrusted-store'",
     ),
 )
 
@@ -448,6 +522,21 @@ class Store:
             ).fetchone()
         return row is not None
 
+    def database_is_available(self) -> bool:
+        with self._connect() as connection:
+            row = connection.execute("PRAGMA integrity_check").fetchone()
+            return row is not None and str(row[0]).lower() == "ok"
+
+    def active_execution_count(self) -> int:
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT COUNT(*) FROM tasks
+                WHERE status IN ('queued','starting','running','verifying')
+                """
+            ).fetchone()
+            return int(row[0]) if row is not None else 0
+
     def _connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self.database_path, timeout=10)
         connection.row_factory = sqlite3.Row
@@ -533,6 +622,584 @@ class Store:
             created_at=row["created_at"],
             task_count=row["task_count"],
         )
+
+    def associate_repository(
+        self,
+        workspace_id: UUID,
+        full_name: str,
+        default_branch: str,
+        branch: str,
+    ) -> RepositoryAssociation:
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", full_name):
+            raise ValueError("Invalid repository full name")
+        if (
+            not re.fullmatch(r"[A-Za-z0-9_./-]+", branch)
+            or ".." in branch
+            or branch.startswith("/")
+            or branch.startswith("-")
+        ):
+            raise ValueError("Invalid branch name")
+        if not re.fullmatch(r"[A-Za-z0-9_./-]+", default_branch):
+            raise ValueError("Invalid default branch")
+        workspace = self.get_workspace(workspace_id)
+        if workspace is None:
+            raise LookupError("Workspace not found")
+        association_id = uuid4()
+        now = _now()
+        with self._connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO repository_associations(
+                    id, workspace_id, full_name, default_branch, branch, local_path, created_at
+                ) VALUES (?, ?, ?, ?, ?, NULL, ?)
+                ON CONFLICT(workspace_id, full_name) DO UPDATE SET
+                    default_branch = excluded.default_branch,
+                    branch = excluded.branch
+                """,
+                (
+                    str(association_id),
+                    str(workspace_id),
+                    full_name,
+                    default_branch,
+                    branch,
+                    now,
+                ),
+            )
+        return self.get_repository_association(workspace_id, full_name)
+
+    def get_repository_association(
+        self,
+        workspace_id: UUID,
+        full_name: str,
+    ) -> RepositoryAssociation:
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT id, workspace_id, full_name, default_branch, branch, local_path, created_at
+                FROM repository_associations
+                WHERE workspace_id = ? AND full_name = ?
+                """,
+                (str(workspace_id), full_name),
+            ).fetchone()
+        if row is None:
+            raise LookupError("Repository association not found")
+        return RepositoryAssociation(
+            id=UUID(row["id"]),
+            workspace_id=UUID(row["workspace_id"]),
+            full_name=row["full_name"],
+            default_branch=row["default_branch"],
+            branch=row["branch"],
+            local_path=row["local_path"],
+            created_at=row["created_at"],
+        )
+
+    def set_repository_local_path(
+        self,
+        workspace_id: UUID,
+        full_name: str,
+        local_path: Path,
+    ) -> RepositoryAssociation:
+        with self._connect() as connection:
+            connection.execute(
+                "UPDATE repository_associations SET local_path = ? "
+                "WHERE workspace_id = ? AND full_name = ?",
+                (str(local_path), str(workspace_id), full_name),
+            )
+        return self.get_repository_association(workspace_id, full_name)
+
+    def list_repository_associations(self, workspace_id: UUID) -> list[RepositoryAssociation]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT id, workspace_id, full_name, default_branch, branch, local_path, created_at
+                FROM repository_associations
+                WHERE workspace_id = ? ORDER BY created_at DESC
+                """,
+                (str(workspace_id),),
+            ).fetchall()
+        return [
+            RepositoryAssociation(
+                id=UUID(row["id"]),
+                workspace_id=UUID(row["workspace_id"]),
+                full_name=row["full_name"],
+                default_branch=row["default_branch"],
+                branch=row["branch"],
+                local_path=row["local_path"],
+                created_at=row["created_at"],
+            )
+            for row in rows
+        ]
+
+    def create_investigation(
+        self,
+        workspace_id: UUID,
+        title: str,
+        description: str,
+    ) -> Investigation:
+        workspace = self.get_workspace(workspace_id)
+        if workspace is None:
+            raise LookupError("Workspace not found")
+        investigation_id = uuid4()
+        now = _now()
+        with self._connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO investigations(
+                    id, workspace_id, title, description, status, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, 'open', ?, ?)
+                """,
+                (str(investigation_id), str(workspace_id), title, description, now, now),
+            )
+            connection.execute(
+                """
+                INSERT INTO investigation_events(investigation_id, kind, message, created_at)
+                VALUES (?, 'investigation_opened', 'Investigation created', ?)
+                """,
+                (str(investigation_id), now),
+            )
+        return self.get_investigation(investigation_id)
+
+    def get_investigation(self, investigation_id: UUID) -> Investigation:
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT id, workspace_id, title, description, status, created_at, updated_at
+                FROM investigations WHERE id = ?
+                """,
+                (str(investigation_id),),
+            ).fetchone()
+        if row is None:
+            raise LookupError("Investigation not found")
+        return Investigation(
+            id=UUID(row["id"]),
+            workspace_id=UUID(row["workspace_id"]),
+            title=row["title"],
+            description=row["description"],
+            status=row["status"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    def list_investigations(self, workspace_id: UUID | None = None) -> list[Investigation]:
+        with self._connect() as connection:
+            if workspace_id is None:
+                rows = connection.execute(
+                    """
+                    SELECT id, workspace_id, title, description, status, created_at, updated_at
+                    FROM investigations ORDER BY created_at DESC
+                    """
+                ).fetchall()
+            else:
+                rows = connection.execute(
+                    """
+                    SELECT id, workspace_id, title, description, status, created_at, updated_at
+                    FROM investigations WHERE workspace_id = ? ORDER BY created_at DESC
+                    """,
+                    (str(workspace_id),),
+                ).fetchall()
+        return [
+            Investigation(
+                id=UUID(row["id"]),
+                workspace_id=UUID(row["workspace_id"]),
+                title=row["title"],
+                description=row["description"],
+                status=row["status"],
+                created_at=row["created_at"],
+                updated_at=row["updated_at"],
+            )
+            for row in rows
+        ]
+
+    def create_patch(
+        self,
+        task_id: UUID,
+        base_revision: str,
+        diff_text: str,
+    ) -> PatchRevision:
+        if "\x00" in diff_text:
+            raise ValueError("Patch contains a null byte")
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT workspace_id FROM tasks WHERE id = ?", (str(task_id),)
+            ).fetchone()
+        if row is None:
+            raise LookupError("Task not found")
+        digest = hashlib.sha256(diff_text.encode("utf-8")).hexdigest()
+        patch_id = uuid4()
+        now = _now()
+        with self._connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO patch_revisions(
+                    id, task_id, workspace_id, base_revision, sha256, diff_text,
+                    approval_status, approved_by, approved_at, applied_status, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, 'not_applied', ?)
+                ON CONFLICT(task_id, sha256) DO NOTHING
+                """,
+                (
+                    str(patch_id),
+                    str(task_id),
+                    row["workspace_id"],
+                    base_revision,
+                    digest,
+                    diff_text,
+                    now,
+                ),
+            )
+            existing = connection.execute(
+                "SELECT id, base_revision FROM patch_revisions "
+                "WHERE task_id = ? AND sha256 = ?",
+                (str(task_id), digest),
+            ).fetchone()
+        if existing is None:
+            raise RuntimeError("Patch revision could not be persisted")
+        if existing["base_revision"] != base_revision:
+            raise ValueError(
+                "Patch digest is already recorded against a different base revision"
+            )
+        return self.get_patch(UUID(existing["id"]))
+
+    def get_patch(self, patch_id: UUID) -> PatchRevision:
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT id, task_id, workspace_id, base_revision, sha256, diff_text,
+                       approval_status, approved_by, approved_at, applied_status, created_at
+                FROM patch_revisions WHERE id = ?
+                """,
+                (str(patch_id),),
+            ).fetchone()
+        if row is None:
+            raise LookupError("Patch not found")
+        return PatchRevision(
+            id=UUID(row["id"]),
+            task_id=UUID(row["task_id"]),
+            workspace_id=UUID(row["workspace_id"]),
+            base_revision=row["base_revision"],
+            sha256=row["sha256"],
+            diff_text=row["diff_text"],
+            approval_status=row["approval_status"],
+            approved_by=row["approved_by"],
+            approved_at=row["approved_at"],
+            applied_status=row["applied_status"],
+            created_at=row["created_at"],
+        )
+
+    def list_patches(self, task_id: UUID) -> list[PatchRevision]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT id, task_id, workspace_id, base_revision, sha256, diff_text,
+                       approval_status, approved_by, approved_at, applied_status, created_at
+                FROM patch_revisions WHERE task_id = ? ORDER BY created_at DESC
+                """,
+                (str(task_id),),
+            ).fetchall()
+        return [self.get_patch(UUID(row["id"])) for row in rows]
+
+    def approve_patch(
+        self,
+        patch_id: UUID,
+        decision: str,
+        actor: str = "authenticated-local-operator",
+    ) -> PatchRevision:
+        if decision not in {"approved", "rejected"}:
+            raise ValueError("Approval decision must be approved or rejected")
+        patch = self.get_patch(patch_id)
+        if patch.applied_status not in {"not_applied"}:
+            raise ValueError("Applied patches cannot change approval")
+        now = _now()
+        with self._connect() as connection:
+            connection.execute(
+                """
+                UPDATE patch_revisions
+                SET approval_status = ?, approved_by = ?, approved_at = ?
+                WHERE id = ?
+                """,
+                (
+                    decision,
+                    actor,
+                    now,
+                    str(patch_id),
+                ),
+            )
+            self._event(
+                connection,
+                patch.task_id,
+                f"patch_{decision}",
+                f"Patch revision was {decision} by the authenticated local operator",
+                {"patch_id": str(patch_id), "sha256": patch.sha256},
+            )
+            self._audit(
+                connection,
+                patch.task_id,
+                f"patch_{decision}",
+                "recorded",
+                now,
+                actor=actor,
+            )
+        return self.get_patch(patch_id)
+
+    def apply_patch(self, patch_id: UUID) -> PatchRevision:
+        patch = self.get_patch(patch_id)
+        if patch.applied_status != "not_applied":
+            raise ValueError("Patch has already been applied or cancelled")
+        if patch.approval_status != "approved":
+            raise PermissionError("Patch requires approved digest-bound human approval")
+        now = _now()
+        with self._connect() as connection:
+            connection.execute(
+                "UPDATE patch_revisions SET applied_status = 'worker_pending' WHERE id = ?",
+                (str(patch_id),),
+            )
+            self._event(
+                connection,
+                patch.task_id,
+                "patch_application_queued",
+                "Approved patch application was queued for the trusted worker",
+                {"patch_id": str(patch_id), "sha256": patch.sha256},
+            )
+            self._audit(
+                connection,
+                patch.task_id,
+                "patch_application_queued",
+                "recorded",
+                now,
+                actor="authenticated-local-operator",
+            )
+        return self.get_patch(patch_id)
+
+    def list_worker_pending_patches(self) -> list[PatchRevision]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT id FROM patch_revisions
+                WHERE approval_status = 'approved' AND applied_status = 'worker_pending'
+                ORDER BY created_at
+                """
+            ).fetchall()
+        return [self.get_patch(UUID(row["id"])) for row in rows]
+
+    def mark_patch_applied(
+        self,
+        patch_id: UUID,
+        worker_id: str,
+        changed_files: list[str],
+    ) -> PatchRevision:
+        patch = self.get_patch(patch_id)
+        now = _now()
+        with self._connect() as connection:
+            connection.execute(
+                "UPDATE patch_revisions SET applied_status = 'applied' WHERE id = ?",
+                (str(patch_id),),
+            )
+            self._event(
+                connection,
+                patch.task_id,
+                "patch_applied",
+                "Approved patch was applied inside the managed workspace",
+                {
+                    "patch_id": str(patch_id),
+                    "worker_id": worker_id,
+                    "changed_files": ",".join(changed_files),
+                },
+            )
+            self._audit(
+                connection,
+                patch.task_id,
+                "patch_applied",
+                "recorded",
+                now,
+                actor="trusted-worker",
+            )
+        return self.get_patch(patch_id)
+
+    def mark_patch_application_failed(
+        self,
+        patch_id: UUID,
+        worker_id: str,
+        reason: str,
+    ) -> PatchRevision:
+        patch = self.get_patch(patch_id)
+        now = _now()
+        with self._connect() as connection:
+            connection.execute(
+                "UPDATE patch_revisions SET applied_status = 'failed' WHERE id = ?",
+                (str(patch_id),),
+            )
+            self._event(
+                connection,
+                patch.task_id,
+                "patch_application_failed",
+                "Approved patch application failed inside the managed workspace",
+                {"patch_id": str(patch_id), "worker_id": worker_id, "reason": reason[:500]},
+            )
+            self._audit(
+                connection,
+                patch.task_id,
+                "patch_application_failed",
+                "recorded",
+                now,
+                actor="trusted-worker",
+            )
+        return self.get_patch(patch_id)
+
+    def record_verification(
+        self,
+        patch_id: UUID,
+        status: str,
+        command: str,
+        exit_code: int | None,
+        output: str | None,
+        worker_id: str | None = None,
+    ) -> VerificationResult:
+        if status not in {"PASS", "FAIL", "TIMEOUT", "CANCELLED", "BLOCKED"}:
+            raise ValueError("Invalid verification status")
+        if len(command) > 2000:
+            raise ValueError("Verification command is too long")
+        if output is not None and len(output) > 100_000:
+            raise ValueError("Verification output is too large")
+        if self.get_patch(patch_id).id != patch_id:
+            raise LookupError("Patch not found")
+        verification_id = uuid4()
+        now = _now()
+        with self._connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO verification_results(
+                    id, patch_id, status, command, exit_code, output, source_actor, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(verification_id),
+                    str(patch_id),
+                    status,
+                    command,
+                    exit_code,
+                    output,
+                    "trusted-worker" if worker_id else "untrusted-store",
+                    now,
+                ),
+            )
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT id, patch_id, status, command, exit_code, output,
+                       source_actor, created_at
+                FROM verification_results WHERE id = ?
+                """,
+                (str(verification_id),),
+            ).fetchone()
+        return VerificationResult(
+            id=UUID(row["id"]),
+            patch_id=UUID(row["patch_id"]),
+            status=row["status"],
+            command=row["command"],
+            exit_code=row["exit_code"],
+            output=row["output"],
+            source_actor=row["source_actor"],
+            created_at=row["created_at"],
+        )
+
+    def list_verifications(self, patch_id: UUID) -> list[VerificationResult]:
+        self.get_patch(patch_id)
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT id, patch_id, status, command, exit_code, output,
+                       source_actor, created_at
+                FROM verification_results WHERE patch_id = ? ORDER BY created_at DESC
+                """,
+                (str(patch_id),),
+            ).fetchall()
+        return [
+            VerificationResult(
+                id=UUID(row["id"]),
+                patch_id=UUID(row["patch_id"]),
+                status=row["status"],
+                command=row["command"],
+                exit_code=row["exit_code"],
+                output=row["output"],
+                source_actor=row["source_actor"],
+                created_at=row["created_at"],
+            )
+            for row in rows
+        ]
+
+    def create_verification_request(
+        self,
+        patch_id: UUID,
+        command: str,
+    ) -> dict[str, str]:
+        patch = self.get_patch(patch_id)
+        if patch.applied_status not in {"not_applied", "applied"}:
+            raise ValueError(
+                "Verification can only be requested for a patch awaiting or "
+                "completing application"
+            )
+        if len(command) < 1 or len(command) > 2000:
+            raise ValueError("Verification command must contain 1 to 2000 characters")
+        request_id = uuid4()
+        now = _now()
+        with self._connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO verification_requests(id, patch_id, command, status, created_at)
+                VALUES (?, ?, ?, 'pending', ?)
+                """,
+                (str(request_id), str(patch_id), command, now),
+            )
+            self._event(
+                connection,
+                patch.task_id,
+                "verification_requested",
+                "Worker verification request was persisted",
+                {"patch_id": str(patch_id), "command": command[:500]},
+            )
+        return {
+            "id": str(request_id),
+            "patch_id": str(patch_id),
+            "command": command,
+            "status": "pending",
+            "created_at": now,
+        }
+
+    def list_pending_verification_requests(self) -> list[dict[str, str]]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT id, patch_id, command, status, created_at
+                FROM verification_requests
+                WHERE status = 'pending'
+                ORDER BY created_at
+                """
+            ).fetchall()
+        return [
+            {
+                "id": str(row["id"]),
+                "patch_id": str(row["patch_id"]),
+                "command": str(row["command"]),
+                "status": str(row["status"]),
+                "created_at": str(row["created_at"]),
+            }
+            for row in rows
+        ]
+
+    def mark_verification_request_running(self, request_id: str) -> bool:
+        with self._connect() as connection:
+            cursor = connection.execute(
+                "UPDATE verification_requests SET status = 'running' "
+                "WHERE id = ? AND status = 'pending'",
+                (request_id,),
+            )
+            return cursor.rowcount == 1
+
+    def mark_verification_request_finished(self, request_id: str) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                "UPDATE verification_requests SET status = 'finished' WHERE id = ?",
+                (request_id,),
+            )
 
     def create_blocked_task(self, workspace_id: UUID, prompt: str, reason: str) -> Task:
         task_id = uuid4()
@@ -1798,7 +2465,14 @@ class Store:
                 "Review record created; no action was executed",
                 {"action": action.value, "status": ApprovalStatus.PENDING.value},
             )
-            self._audit(connection, task_id, "approval_requested", "recorded", now)
+            self._audit(
+                connection,
+                task_id,
+                "approval_requested",
+                "recorded",
+                now,
+                actor="authenticated-local-operator",
+            )
         approval = self.get_approval(approval_id)
         if approval is None:
             raise RuntimeError("Persisted approval could not be loaded")
@@ -1823,7 +2497,10 @@ class Store:
         return None if row is None else self._approval(row)
 
     def decide_approval(
-        self, approval_id: int, decision: ApprovalStatus, actor: str = "local-user"
+        self,
+        approval_id: int,
+        decision: ApprovalStatus,
+        actor: str = "authenticated-local-operator",
     ) -> Approval | None:
         if decision not in {ApprovalStatus.APPROVED, ApprovalStatus.REJECTED}:
             raise ValueError("A decision must be approved or rejected")
@@ -1857,7 +2534,14 @@ class Store:
                 f"Approval was {decision.value}; no action was executed",
                 {"status": decision.value},
             )
-            self._audit(connection, task_id, f"approval_{decision.value}", "recorded", now)
+            self._audit(
+                connection,
+                task_id,
+                f"approval_{decision.value}",
+                "recorded",
+                now,
+                actor=actor,
+            )
         return self.get_approval(approval_id)
 
     def register_artifact(
@@ -2081,11 +2765,12 @@ class Store:
         operation: str,
         result: str,
         created_at: str,
+        actor: str = "local-user",
     ) -> None:
         connection.execute(
             "INSERT INTO audit_events(task_id, operation, actor, result, created_at) "
-            "VALUES (?, ?, 'local-user', ?, ?)",
-            (str(task_id), operation, result, created_at),
+            "VALUES (?, ?, ?, ?, ?)",
+            (str(task_id), operation, actor, result, created_at),
         )
 
     @staticmethod

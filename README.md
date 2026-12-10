@@ -1,161 +1,326 @@
 # DEVFORGE AI
 
-DEVFORGE is a local-first coding workbench. An authenticated task can be queued
-through FastAPI, executed by the dedicated OpenHands worker and pinned Agent
-Server, independently verified, safely promoted, and retrieved through the
-artifact API. One real end-to-end acceptance has passed; broad lifecycle,
-security, recovery, and release gates remain in progress. Browser Use remains
-deferred.
+<div align="center">
 
-The backend enforces an internal task-state transition graph and will not mark
-a task completed without independent verification. Approval/rejection records
-and audit history are available only for tasks that reach review; decisions
-are records and do not execute actions. Registered artifact metadata can be
-listed and small UTF-8 text files previewed through a path/symlink-checked,
-digest-checked endpoint. Artifact promotion uses a durable journal and refuses
-conflicting workspace writes.
+**Your local-first AI software engineering workbench.**
 
-## Agency showcase UI
+Plan, execute, review, approve, patch, and verify software engineering tasks with a controlled local runtime.
 
-The React application provides a loopback-only product shell with Overview,
-Workspaces, New task, Task history, Artifacts, Approvals, GitHub, and Settings
-routes. The UI uses live FastAPI health/workspace/task/artifact/session data;
-it does not substitute demo metrics or fake task progress. Desktop, tablet,
-and mobile Playwright workflows verify login, workspace creation, runtime
-gating, GitHub navigation, and horizontal overflow.
+[![Local-first](https://img.shields.io/badge/Local--first-Yes-22c55e)](#)
+[![OpenHands](https://img.shields.io/badge/OpenHands-1.60.1-2563eb)](infra/openhands/pyproject.toml)
+[![Python](https://img.shields.io/badge/Python-3.12-3776ab)](backend/pyproject.toml)
+[![React](https://img.shields.io/badge/React-19-61dafb)](frontend/package.json)
+[![Docker](https://img.shields.io/badge/Docker-Compose-2496ed)](compose.yaml)
+[![License](https://img.shields.io/badge/License-MIT-8b5cf6)](LICENSE)
 
-The GitHub view is read-only. It uses the local `gh` CLI for account status,
-repository discovery, and branch discovery. DEVFORGE never returns or stores
-the GitHub token in browser state. Remote push, commit, pull-request creation,
-repository clone, and task execution against a GitHub repository are not
-currently implemented.
+**Current status:** [READY WITH DOCUMENTED LIMITATIONS](docs/PROJECT_STATUS.md) for a local agency demo.
+Production readiness, private GitHub authorization, Browser Use, and commercial license clearance remain open.
 
-## Local development
+</div>
 
-Requirements: WSL 2/Linux, Python 3.12+, `uv`, Node.js 24+, npm, Docker Desktop
-with WSL integration, and the local Ollama model `qwen2.5-coder:7b`.
+## Contents
 
-Set a local operator password before starting the API. Generate a random secret
-and keep it in a password manager; do not commit it or paste it into source
-files:
+- [What DEVFORGE does](#what-devforge-does)
+- [Verified workflow](#verified-workflow)
+- [Interface gallery](#interface-gallery)
+- [Architecture](#architecture)
+- [Quick start](#quick-start)
+- [Docker Compose](#docker-compose)
+- [Configuration](#configuration)
+- [API overview](#api-overview)
+- [Testing](#testing)
+- [Security and privacy](#security-and-privacy)
+- [GitHub integration](#github-integration)
+- [Known limitations](#known-limitations)
+- [Roadmap](#roadmap)
+- [Documentation](#documentation)
+- [Contributing](#contributing)
+- [License](#license)
+
+## What DEVFORGE does
+
+DEVFORGE combines a focused React review surface with a FastAPI control plane and a dedicated OpenHands worker.
+
+| Capability | What is implemented |
+|---|---|
+| Local task execution | Queue work for the dedicated worker and observe persisted lifecycle events |
+| Managed workspaces | Create application-owned workspace directories without accepting arbitrary host paths |
+| Real agent execution | Run OpenHands against the pinned Agent Server and local Ollama model |
+| Artifact review | Register, digest-check, preview, and retrieve small UTF-8 text artifacts |
+| Patch workflow | Persist immutable patch revisions, record human approval, and queue trusted-worker application |
+| Verification | Run allowlisted verification commands through the worker and record real exit codes and output |
+| GitHub public repositories | Discover branches and clone public repositories into managed workspaces |
+| Local authentication | Protect the API with an environment-configured operator password and server-side sessions |
+| Persistence | Preserve tasks, events, approvals, patches, verification records, and artifacts across restarts |
+
+## Verified workflow
+
+```mermaid
+flowchart LR
+    A[Authenticated operator] --> B[React frontend]
+    B --> C[FastAPI control plane]
+    C --> D[SQLite state and audit]
+    C --> E[Dedicated worker heartbeat]
+    E --> F[OpenHands Agent Server]
+    F --> G[Ollama qwen2.5-coder:7b]
+    F --> H[Managed disposable workspace]
+    H --> I[Independent artifact verification]
+    I --> C
+    C --> J[Human approval]
+    J --> K[Trusted worker patch application]
+    K --> L[Trusted before/after verification]
+```
+
+The live acceptance path is evidenced in [TEST_EVIDENCE.md](docs/TEST_EVIDENCE.md), including a real file-editor task, SHA-256-matched artifact, restart retrieval, approved patch application, and before-fail/after-pass verification.
+
+## Interface gallery
+
+The following screenshots were captured from the running Playwright application.
+
+<p>
+  <img src="assets/screenshots/overview-desktop.png" alt="DEVFORGE desktop dashboard" width="49%">
+  <img src="assets/screenshots/dashboard-tablet.png" alt="DEVFORGE tablet dashboard" width="49%">
+</p>
+
+<p>
+  <img src="assets/screenshots/dashboard-mobile.png" alt="DEVFORGE mobile dashboard" width="49%">
+  <img src="assets/screenshots/dashboard-small-mobile.png" alt="DEVFORGE small mobile dashboard" width="49%">
+</p>
+
+
+## Architecture
+
+```mermaid
+flowchart TB
+    subgraph Local host
+        UI[React / Vite]
+        API[FastAPI]
+        DB[(SQLite)]
+        DATA[Managed workspaces and artifacts]
+    end
+
+    subgraph Compose runtime
+        UI --> API
+        API --> DB
+        API --> DATA
+        API --> WORKER[OpenHands worker]
+        WORKER --> SERVER[Agent Server]
+        SERVER --> SANDBOX[Disposable workspace]
+    end
+
+    WORKER --> OPROXY[Allowlist Ollama proxy]
+    OPROXY --> OLLAMA[Windows Ollama]
+```
+
+Detailed component and trust-boundary documentation:
+
+- [System overview](docs/architecture/system-overview.md)
+- [Backend](docs/architecture/backend.md)
+- [Frontend](docs/architecture/frontend.md)
+- [Security](docs/architecture/security.md)
+- [Deployment](docs/architecture/deployment.md)
+- [Architecture decisions](docs/architecture/decisions/)
+
+## Quick start
+
+### Requirements
+
+- Windows 11 + WSL 2 with Ubuntu
+- Docker Desktop with WSL integration
+- Python 3.12
+- `uv`
+- Node.js 24+
+- npm
+- Ollama with `qwen2.5-coder:7b` already available
+
+### Local development
 
 ```bash
 export DEVFORGE_AUTH_PASSWORD="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
-printf 'DEVFORGE local login password: %s\n' "$DEVFORGE_AUTH_PASSWORD"
-```
 
-```bash
 cd backend
 uv sync --frozen --extra dev
+
 cd ../frontend
 npm ci
+
 cd ..
 bash scripts/dev.sh
 ```
 
-Open the Vite URL printed in the terminal (normally
-`http://127.0.0.1:5173`). The API and frontend bind to loopback. `Ctrl+C` stops
-the frontend and the script stops its API process. Data is stored under
-`./data` by default; set `DEVFORGE_DATA_DIR` to change it. Do not expose these
-development services to an untrusted network.
+The launcher reports its loopback API and Vite URLs. It starts the API and frontend independently of worker availability.
 
-If either default port is occupied, set `DEVFORGE_API_PORT` and/or
-`DEVFORGE_WEB_PORT` to distinct available loopback ports before starting.
-
-For production frontend assets and checks:
+For occupied ports:
 
 ```bash
-cd frontend
-npm run lint
-npm run typecheck
-npm test
-npm run build
+DEVFORGE_API_PORT=18300 DEVFORGE_WEB_PORT=15186 bash scripts/dev.sh
 ```
 
-```bash
-cd backend
-uv run ruff check devforge_api tests
-uv run pytest
-```
+Stop the launcher with `Ctrl+C`.
 
-### Backup and recovery
-
-For the full local application state, stop the stack first. The backup command
-refuses active tasks and creates a private, hash-manifested directory containing
-the SQLite database, workspace files, and artifact-promotion staging. It
-validates SQLite integrity, foreign keys, and every registered artifact's size
-and SHA-256. Keep backups outside the repository and protect them as sensitive
-data: task prompts and results may contain private information.
-
-```bash
-mkdir -p "$HOME/devforge-backups"
-docker compose stop frontend openhands-worker api
-docker compose run --rm --no-deps \
-  -v "$HOME/devforge-backups:/backups" api \
-  python -m devforge_api.maintenance backup-app /data /backups
-docker compose up -d
-```
-
-Restore into a new directory within the persistent data volume. This never
-replaces the existing data. Stop all services, run the restore, then point both
-the API and worker at the restored directory before starting the stack:
-
-```bash
-docker compose stop frontend openhands-worker api
-docker compose run --rm --no-deps \
-  -v "$HOME/devforge-backups:/backups:ro" api \
-  python -m devforge_api.maintenance restore-app \
-  /backups/devforge-app-backup-<timestamp> /data/restored
-export DEVFORGE_CONTAINER_DATA_DIR=/data/restored
-docker compose up -d
-```
-
-The restore validates the manifest and artifact hashes, then atomically
-publishes a new data directory without replacing an existing path. Verify API
-health and task/artifact retrieval before using it. To return to the original
-data, stop the stack, unset `DEVFORGE_CONTAINER_DATA_DIR`, and start it again. Keep the
-stack stopped during backup and restore; the commands do not encrypt backups or
-provide off-host storage.
-
-SQLite-only backup and restore remain available for database maintenance:
-
-```bash
-uv run python -m devforge_api.maintenance backup ../data/devforge.sqlite3 ../data/backups
-uv run python -m devforge_api.maintenance check ../data/backups/devforge-backup-<timestamp>.sqlite3
-uv run python -m devforge_api.maintenance restore ../data/backups/devforge-backup-<timestamp>.sqlite3 ../data/recovered.sqlite3
-uv run python -m devforge_api.maintenance prune ../data/backups --older-than-days 30
-```
-
-Retention pruning is dry-run by default; add `--apply` only after reviewing
-the listed candidates.
-
-The API requires the `DEVFORGE_AUTH_PASSWORD` environment variable (minimum
-32 characters). It creates a single local operator session using an HttpOnly,
-SameSite=Strict cookie; sessions expire after 8 hours by default. Set
-`DEVFORGE_SESSION_TTL_SECONDS` to adjust the lifetime (5 minutes to 7 days).
-Five failed login attempts trigger a 15-minute process-local lockout. Unsafe
-API requests require an allowed `Origin`. The current HTTP cookie defaults are
-for loopback-only development; do not expose the app remotely or disable TLS
-cookie protection for a non-loopback deployment.
-
-The local Compose stack in `compose.yaml` starts the API, dedicated worker,
-and frontend. It binds the frontend to loopback, uses digest-pinned base
-images, and persists data in a named volume. The API remains on an internal
-network; only the worker receives the Docker socket to start isolated Agent
-Server containers. Set `DEVFORGE_AUTH_PASSWORD` before startup:
+## Docker Compose
 
 ```bash
 export DEVFORGE_AUTH_PASSWORD="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
-docker compose --env-file .env.example up -d --build
+export DEVFORGE_WEB_PORT=15193
+
+docker compose up --detach --build --wait
 ```
 
-The worker requires Docker Desktop/WSL Docker socket access, the pinned Agent
-Server image already available locally, and Ollama reachable at
-`host.docker.internal:11434`. Compose does not pull the agent image at runtime.
-This local setup is not production-ready; the frontend ingress network permits
-outbound connectivity, and backups, broader recovery/security gates, and
-complete image/dependency notices remain outstanding.
+Frontend: `http://127.0.0.1:15193/`
+API health: `http://127.0.0.1:15193/api/v1/health`
 
-See [environment setup](docs/ENVIRONMENT_SETUP.md),
-[project status](docs/PROJECT_STATUS.md), and
-[test evidence](docs/TEST_EVIDENCE.md) for limitations and verified results.
+Compose defaults to loopback-only frontend access. The API stays on an internal network; the dedicated worker alone receives Docker daemon access.
+
+```bash
+docker compose ps
+docker compose logs --tail=100 api openhands-worker
+docker compose down
+```
+
+Do not use destructive volume cleanup against valuable local data.
+
+## Configuration
+
+| Variable | Purpose | Default |
+|---|---|---|
+| `DEVFORGE_AUTH_PASSWORD` | Required local operator password, minimum 32 characters | Required |
+| `DEVFORGE_SESSION_TTL_SECONDS` | Server-side session lifetime | `28800` |
+| `DEVFORGE_WEB_PORT` | Host loopback frontend port | `5173` |
+| `DEVFORGE_API_PORT` | Development API port | `18300` |
+| `DEVFORGE_TASK_SUBMISSION_LIMIT` | Submission rate limit | `10` |
+| `DEVFORGE_TASK_SUBMISSION_WINDOW_SECONDS` | Submission rate window | `3600` |
+| `OPENHANDS_TASK_TIMEOUT_SECONDS` | Worker task timeout | `300` |
+| `GITHUB_TOKEN` / `GH_TOKEN` | Optional authorized backend GitHub credential | Not set |
+
+Never print, commit, or place credentials in task prompts. Private GitHub support is not claimed until an authorized private repository is successfully tested.
+
+## API overview
+
+Primary endpoint groups:
+
+- `POST /api/v1/auth/login`
+- `GET /api/v1/auth/session`
+- `POST /api/v1/auth/logout`
+- `GET /api/v1/health`
+- `/api/v1/workspaces`
+- `/api/v1/tasks`
+- `/api/v1/tasks/{task_id}/artifacts`
+- `/api/v1/tasks/{task_id}/patches`
+- `/api/v1/patches/{patch_id}/approval`
+- `/api/v1/patches/{patch_id}/apply`
+- `/api/v1/patches/{patch_id}/verifications/request`
+- `/api/v1/patches/{patch_id}/verifications`
+- `/api/v1/github/status`
+- `/api/v1/github/repositories`
+
+Authentication is required for application resources except public health and authentication/session endpoints. Unsafe requests require an allowed `Origin`.
+
+## Testing
+
+```bash
+# Backend
+cd backend
+uv run pytest -o addopts=
+uv run ruff check devforge_api tests
+uv run python -m compileall -q devforge_api tests
+
+# Frontend
+cd frontend
+npm test -- --run
+npm run typecheck
+npm run lint
+npm run build
+
+# Browser and accessibility
+cd frontend
+npm run test:e2e
+
+# Dependency audits
+npm audit --omit=dev --audit-level=high
+npm audit --audit-level=critical
+
+# Compose
+docker compose config --quiet
+docker compose ps
+```
+
+Actual pass counts and live evidence are retained in [TEST_EVIDENCE.md](docs/TEST_EVIDENCE.md).
+
+## Security and privacy
+
+- One loopback-only local operator in the MVP
+- HttpOnly, SameSite=Strict session cookies
+- Five failed logins trigger a process-local 15-minute lockout
+- Allowed-Origin checks on unsafe API requests
+- Managed workspace and no-follow path validation
+- Docker socket isolated to the worker
+- Internal Agent Server network and bounded resource limits
+- Artifact SHA-256 and exact-size verification
+- Allowlisted verification commands
+- Trusted-worker provenance required for verification evidence
+- No automatic remote push or repository mutation
+
+The application is not designed for public internet exposure or multi-tenant use. Prompts and artifacts may contain sensitive content.
+
+## GitHub integration
+
+Verified:
+
+- Public repository metadata
+- Public branch discovery
+- Managed-workspace public clone
+- Missing credential and failed clone states
+- Credential-safe private-clone askpass transport
+
+Not verified:
+
+- Private repository access
+- Push or pull-request operations
+- Private token-backed repository discovery
+
+No private credential is accepted or claimed verified unless the current environment contains an authorized token and a live private repository test succeeds.
+
+## Known limitations
+
+- Private GitHub support is unverified.
+- Browser Use is deferred.
+- The UI is built for a single local operator, not remote multi-user identity.
+- HTTP is loopback-only; production HTTPS is not implemented.
+- Commercial license/image/model notice clearance is incomplete.
+- Crash-boundary, backup, and recovery evidence continues to expand.
+- Native assistive-technology testing is not a substitute for completed manual screen-reader review.
+- Docker daemon restart behavior remains platform-dependent.
+
+See [REMAINING_WORK.md](docs/REMAINING_WORK.md), [RISK_REGISTER.md](docs/RISK_REGISTER.md), and [RELEASE limitations](docs/PROJECT_STATUS.md).
+
+## Roadmap
+
+- Complete private GitHub authorization with a disposable authorized repository
+- Add an authorized Browser Use runtime only after target/network policy review
+- Expand verification cancellation, timeout, and cleanup
+- Complete clean-install and license/notice inventory
+- Add stronger remote identity and HTTPS only after deployment requirements are approved
+
+## Documentation
+
+- [Project status](docs/PROJECT_STATUS.md)
+- [Implementation tracker](docs/IMPLEMENTATION_TRACKER.md)
+- [Test evidence](docs/TEST_EVIDENCE.md)
+- [Remaining work](docs/REMAINING_WORK.md)
+- [Decision log](docs/DECISION_LOG.md)
+- [Risk register](docs/RISK_REGISTER.md)
+- [Environment setup](docs/ENVIRONMENT_SETUP.md)
+- [Architecture](docs/architecture/README.md)
+
+## Contributing
+
+Preserve existing work, use focused changes, add a regression test for behavior changes, and run the relevant backend/frontend/browser gates before submitting.
+
+Do not commit secrets, generated database files, cookies, private clone directories, or test credentials.
+
+## License
+
+DEVFORGE AI source code is licensed under the [MIT License](LICENSE).
+
+OpenHands, Docker images, Ollama, and the local model retain their own third-party license and notice obligations. The repository does not claim complete legal clearance for redistribution.

@@ -7,6 +7,10 @@ import {
   type AuditEvent,
   type GitHubRepository,
   type GitHubStatus,
+  type Investigation,
+  type PatchRevision,
+  type RepositoryAssociation,
+  type VerificationResult,
   type ServiceStatus,
   type Task,
   type Workspace,
@@ -21,7 +25,13 @@ type Screen =
   | "artifacts"
   | "approvals"
   | "github"
-  | "settings";
+  | "projects"
+  | "investigations"
+  | "agents"
+  | "code-changes"
+  | "verification"
+  | "settings"
+  | "not-found";
 
 type AuthenticationState = "checking" | "authenticated" | "unauthenticated" | "offline";
 
@@ -33,8 +43,38 @@ const navigation: { id: Screen; label: string; group: string }[] = [
   { id: "artifacts", label: "Artifacts", group: "Review" },
   { id: "approvals", label: "Approvals", group: "Review" },
   { id: "github", label: "GitHub", group: "System" },
+  { id: "projects", label: "Projects", group: "Workspace" },
+  { id: "investigations", label: "Investigations", group: "Build" },
+  { id: "agents", label: "AI Agents", group: "Build" },
+  { id: "code-changes", label: "Code Changes", group: "Review" },
+  { id: "verification", label: "Verification", group: "Review" },
   { id: "settings", label: "Settings", group: "System" },
 ];
+
+const screenRoutes: Record<Exclude<Screen, "not-found" | "task">, string> = {
+  overview: "/",
+  workspaces: "/workspaces",
+  "new-task": "/tasks/new",
+  history: "/tasks",
+  artifacts: "/artifacts",
+  approvals: "/approvals",
+  github: "/github",
+  projects: "/projects",
+  investigations: "/investigations",
+  agents: "/agents",
+  "code-changes": "/code-changes",
+  verification: "/verification",
+  settings: "/settings",
+};
+
+function screenFromLocation(): Screen {
+  const path = window.location.pathname.replace(/\/+$/, "") || "/";
+  const match = (Object.entries(screenRoutes) as [Exclude<Screen, "not-found" | "task">, string][])
+    .find(([, route]) => route === path);
+  if (match) return match[0];
+  if (/^\/tasks\/[^/]+$/.test(path)) return "task";
+  return "not-found";
+}
 
 function formatDate(value: string) {
   return new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(
@@ -44,6 +84,12 @@ function formatDate(value: string) {
 
 function StatusPill({ status }: { status: string }) {
   return <span className={`status-pill status-${status}`}>{status.replaceAll("_", " ")}</span>;
+}
+
+export function countActiveExecutions(tasks: Task[]): number {
+  return tasks.filter((task) =>
+    ["queued", "starting", "running", "verifying"].includes(task.status),
+  ).length;
 }
 
 export default function App() {
@@ -56,12 +102,42 @@ export default function App() {
   const [artifacts, setArtifacts] = useState<Artifact[]>([]);
   const [githubStatus, setGithubStatus] = useState<GitHubStatus | null>(null);
   const [githubRepositories, setGithubRepositories] = useState<GitHubRepository[]>([]);
-  const [screen, setScreen] = useState<Screen>("overview");
+  const [githubLoading, setGitHubLoading] = useState(true);
+  const [investigations, setInvestigations] = useState<Investigation[]>([]);
+  const [repositoryAssociations, setRepositoryAssociations] = useState<RepositoryAssociation[]>([]);
+  const [screen, setScreen] = useState<Screen>(screenFromLocation);
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [selectedTask, setSelectedTask] = useState<Task | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [refreshKey, setRefreshKey] = useState(0);
+
+  const navigate = useCallback((nextScreen: Screen) => {
+    setScreen(nextScreen);
+    if (nextScreen === "task") return;
+    const route = nextScreen === "not-found" ? window.location.pathname : screenRoutes[nextScreen];
+    if (window.location.pathname !== route) {
+      window.history.pushState({}, "", route);
+    }
+  }, []);
+
+  useEffect(() => {
+    const syncRoute = () => {
+      const nextScreen = screenFromLocation();
+      setScreen(nextScreen);
+      if (nextScreen === "task") {
+        const match = window.location.pathname.match(/^\/tasks\/([^/]+)$/);
+        if (match) setSelectedTaskId(decodeURIComponent(match[1]));
+      }
+    };
+    window.addEventListener("popstate", syncRoute);
+    return () => window.removeEventListener("popstate", syncRoute);
+  }, []);
+
+  useEffect(() => {
+    const match = window.location.pathname.match(/^\/tasks\/([^/]+)$/);
+    if (match) setSelectedTaskId(decodeURIComponent(match[1]));
+  }, []);
 
   const refresh = useCallback(async () => {
     setLoading(true);
@@ -77,17 +153,34 @@ export default function App() {
       setWorkspaces(workspaceList);
       setTasks(taskList);
       setApprovals(approvalList);
+      setGitHubLoading(true);
+      void Promise.all([api.githubStatus(), api.githubRepositories()])
+        .then(([status, repositories]) => {
+          setGithubStatus(status);
+          setGithubRepositories(repositories);
+        })
+        .catch(() => {
+          setGithubStatus({
+            connected: false,
+            host: "github.com",
+            login: null,
+            reason: "GitHub status could not be loaded.",
+          });
+          setGithubRepositories([]);
+        })
+        .finally(() => setGitHubLoading(false));
       try {
-        setGithubStatus(await api.githubStatus());
-        setGithubRepositories(await api.githubRepositories());
+        setInvestigations(await api.investigations());
       } catch {
-        setGithubStatus({
-          connected: false,
-          host: "github.com",
-          login: null,
-          reason: "GitHub status could not be loaded.",
-        });
-        setGithubRepositories([]);
+        setInvestigations([]);
+      }
+      try {
+        const associations = await Promise.all(
+          workspaceList.map((workspace) => api.repositoryAssociations(workspace.id)),
+        );
+        setRepositoryAssociations(associations.flat());
+      } catch {
+        setRepositoryAssociations([]);
       }
       const artifactLists = await Promise.all(
         taskList.map((task) => api.artifacts(task.id)),
@@ -130,8 +223,6 @@ export default function App() {
       setWorkspaces([]);
       setApprovals([]);
       setArtifacts([]);
-      setGithubStatus(null);
-      setGithubRepositories([]);
       setGithubStatus(null);
       setGithubRepositories([]);
       setSelectedTask(null);
@@ -182,9 +273,7 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [authentication, selectedTaskId, selectedTaskStatus]);
 
-  const activeCount = tasks.filter((task) =>
-    ["queued", "starting", "running", "verifying", "review"].includes(task.status),
-  ).length;
+  const activeCount = countActiveExecutions(tasks);
   const selectedWorkspace = useMemo(() => {
     if (!selectedTask) return null;
     return workspaces.find((workspace) => workspace.id === selectedTask.workspace_id) ?? null;
@@ -193,6 +282,7 @@ export default function App() {
   function showTask(taskId: string) {
     setSelectedTaskId(taskId);
     setScreen("task");
+    window.history.pushState({}, "", `/tasks/${encodeURIComponent(taskId)}`);
   }
 
   function refreshData() {
@@ -209,6 +299,7 @@ export default function App() {
     setSelectedTaskId(task.id);
     setSelectedTask(task);
     setScreen("task");
+    window.history.pushState({}, "", `/tasks/${encodeURIComponent(task.id)}`);
     refreshData();
   }
 
@@ -263,7 +354,7 @@ export default function App() {
   return (
     <div className="app-shell">
       <aside className="sidebar">
-        <a className="brand" href="#" onClick={(event) => { event.preventDefault(); setScreen("overview"); }}>
+        <a className="brand" href="/" onClick={(event) => { event.preventDefault(); navigate("overview"); }}>
           <span className="brand-mark" aria-hidden="true">D</span>
           <span><strong>DEVFORGE</strong><small>LOCAL WORKBENCH</small></span>
         </a>
@@ -275,7 +366,7 @@ export default function App() {
                 <button
                   className={`nav-item ${screen === item.id ? "selected" : ""}`}
                   key={item.id}
-                  onClick={() => setScreen(item.id)}
+                  onClick={() => navigate(item.id)}
                   aria-current={screen === item.id ? "page" : undefined}
                 >
                   <span className="nav-dot" aria-hidden="true" />{item.label}
@@ -297,7 +388,7 @@ export default function App() {
           <div className="breadcrumbs"><span>DEVFORGE</span><span className="crumb-slash">/</span><strong>{screenTitle(screen)}</strong></div>
           <div className="topbar-right">
             <span className="local-badge"><span /> LOCAL ONLY</span>
-            <button className="avatar" aria-label="Open settings" onClick={() => setScreen("settings")}>DF</button>
+            <button className="avatar" aria-label="DF Open settings" onClick={() => navigate("settings")}>DF</button>
             <button className="button button-secondary" onClick={() => void signOut()}>Sign out</button>
           </div>
         </header>
@@ -315,10 +406,13 @@ export default function App() {
               artifacts={artifacts}
               githubStatus={githubStatus}
               githubRepositories={githubRepositories}
+              githubLoading={githubLoading}
+              investigations={investigations}
+              repositoryAssociations={repositoryAssociations}
               activeCount={activeCount}
               selectedTask={selectedTask}
               selectedWorkspace={selectedWorkspace}
-              onNavigate={setScreen}
+              onNavigate={navigate}
               onCreateWorkspace={createWorkspace}
               onCreateTask={createTask}
               onShowTask={showTask}
@@ -335,6 +429,7 @@ export default function App() {
 
 function screenTitle(screen: Screen) {
   if (screen === "task") return "Task detail";
+  if (screen === "not-found") return "Page not found";
   return navigation.find((item) => item.id === screen)?.label ?? "Overview";
 }
 
@@ -384,10 +479,12 @@ function LoginScreen({
             autoComplete="current-password"
             value={password}
             onChange={(event) => setPassword(event.target.value)}
+            aria-invalid={error ? true : undefined}
+            aria-describedby={error ? "login-error" : undefined}
             required
             maxLength={512}
           />
-          {error && <p className="form-error" role="alert">{error}</p>}
+          {error && <p id="login-error" className="form-error" role="alert">{error}</p>}
           <button className="button button-primary" disabled={busy || !password}>
             {busy ? "Signing in…" : "Sign in"}
           </button>
@@ -406,6 +503,9 @@ type ScreenProps = {
   artifacts: Artifact[];
   githubStatus: GitHubStatus | null;
   githubRepositories: GitHubRepository[];
+  githubLoading: boolean;
+  investigations: Investigation[];
+  repositoryAssociations: RepositoryAssociation[];
   activeCount: number;
   selectedTask: Task | null;
   selectedWorkspace: Workspace | null;
@@ -428,8 +528,26 @@ function ScreenContent(props: ScreenProps) {
     case "artifacts": return <ArtifactsScreen artifacts={props.artifacts} />;
     case "approvals": return <ApprovalsScreen {...props} />;
     case "github": return <GitHubScreen {...props} />;
+    case "projects": return <ProjectsScreen {...props} />;
+    case "investigations": return <InvestigationsScreen {...props} />;
+    case "agents": return <AgentsScreen {...props} />;
+    case "code-changes": return <CodeChangesScreen {...props} />;
+    case "verification": return <VerificationScreen {...props} />;
     case "settings": return <SettingsScreen {...props} />;
+    case "not-found": return <NotFoundScreen onNavigate={props.onNavigate} />;
   }
+}
+
+function NotFoundScreen({ onNavigate }: Pick<ScreenProps, "onNavigate">) {
+  return (
+    <section className="offline-panel">
+      <span className="offline-icon" aria-hidden="true">404</span>
+      <p className="eyebrow">UNKNOWN ROUTE</p>
+      <h1>Page not found</h1>
+      <p>The requested DEVFORGE page does not exist. Return to the dashboard or choose another item in navigation.</p>
+      <button className="button button-primary" onClick={() => onNavigate("overview")}>Return to overview</button>
+    </section>
+  );
 }
 
 function Dashboard(props: ScreenProps) {
@@ -441,9 +559,9 @@ function Dashboard(props: ScreenProps) {
       </PageHeading>
       {!props.service?.agent.available && <RuntimeBanner service={props.service} />}
       <div className="metrics-grid">
-        <Metric label="Workspaces" value={String(props.workspaces.length).padStart(2, "0")} note="Local and isolated" />
-        <Metric label="Tasks tracked" value={String(props.tasks.length).padStart(2, "0")} note="Persisted in SQLite" />
-        <Metric label="Active runs" value={String(props.activeCount).padStart(2, "0")} note={props.activeCount ? "Currently running" : "No tasks running"} />
+        <Metric label="Workspaces" value={String(props.workspaces.length)} note="Local and isolated" />
+        <Metric label="Tasks tracked" value={String(props.tasks.length)} note="Persisted in SQLite" />
+        <Metric label="Active runs" value={String(props.activeCount)} note={props.activeCount ? "Currently running" : "No tasks running"} />
       </div>
       <section className="section-block">
         <div className="section-heading"><div><p className="eyebrow">RECENT ACTIVITY</p><h2>Latest tasks</h2></div><button className="text-button" onClick={() => props.onNavigate("history")}>View all →</button></div>
@@ -681,10 +799,10 @@ function ArtifactsScreen({ artifacts }: Pick<ScreenProps, "artifacts">) {
 }
 
 function RuntimeCard({ service }: { service: ServiceStatus | null }) {
-  return <article className="runtime-card"><div className="runtime-card-head"><div className="runtime-avatar">OH</div><div><h3>OpenHands</h3><p>Primary coding-agent foundation</p></div><StatusPill status={service?.agent.available ? "available" : "unavailable"} /></div><div className="runtime-details"><div><span>Model</span><strong>{service?.agent.model ?? "Not reported"}</strong></div><div><span>Worker</span><strong>{service?.agent.available ? "OH-002 · Ready" : "OH-002 · Unavailable"}</strong></div><div><span>Browser Use</span><strong>Deferred</strong></div></div>{service?.agent.reason && <p className="runtime-reason">{service.agent.reason}</p>}</article>;
+  return <article className="runtime-card"><div className="runtime-card-head"><div className="runtime-avatar">OH</div><div><h3>OpenHands</h3><p>Primary coding-agent foundation</p></div><StatusPill status={service?.agent.available ? "available" : "unavailable"} /></div><div className="runtime-details"><div><span>Model</span><strong>{service?.agent.model ?? "Not reported"}</strong></div><div><span>Database</span><strong>{service?.database?.status ?? "unknown"}</strong></div><div><span>Ollama</span><strong>{service?.ollama?.status ?? "unknown"}</strong></div><div><span>Worker</span><strong>{service?.openhands?.status ?? "unknown"}</strong></div><div><span>Execution</span><strong>{service?.execution?.status ?? "unknown"}</strong></div><div><span>GitHub</span><strong>{service?.github?.status ?? "unknown"}</strong></div><div><span>Browser Use</span><strong>Deferred</strong></div></div>{service?.agent.reason && <p className="runtime-reason">{service.agent.reason}</p>}</article>;
 }
 
-function GitHubScreen({ githubStatus, githubRepositories }: ScreenProps) {
+function GitHubScreen({ githubStatus, githubRepositories, githubLoading }: ScreenProps) {
   const [selectedRepository, setSelectedRepository] = useState("");
   const [branches, setBranches] = useState<{ name: string; protected: boolean }[]>([]);
   const [branchError, setBranchError] = useState<string | null>(null);
@@ -719,13 +837,13 @@ function GitHubScreen({ githubStatus, githubRepositories }: ScreenProps) {
       <div className="section-heading">
         <div>
           <p className="eyebrow">CONNECTION</p>
-          <h2>{githubStatus?.connected ? "Connected" : "Not connected"}</h2>
+          <h2>{githubLoading ? "Checking connection" : githubStatus?.connected ? "Connected" : "Not connected"}</h2>
         </div>
-        <StatusPill status={githubStatus?.connected ? "available" : "unavailable"} />
+        <StatusPill status={githubLoading ? "checking" : githubStatus?.connected ? "available" : "unavailable"} />
       </div>
       {githubStatus?.login && <p className="github-account">Account: <strong>{githubStatus.login}</strong> · {githubStatus.host}</p>}
       {githubStatus?.reason && <p className="runtime-reason">{githubStatus.reason}</p>}
-      {!githubStatus?.connected && (
+      {!githubLoading && !githubStatus?.connected && (
         <p className="github-note">Run <code>gh auth login</code> in the same local environment as the backend, then refresh this page. Tokens are never displayed or persisted by DEVFORGE.</p>
       )}
     </section>
@@ -741,7 +859,9 @@ function GitHubScreen({ githubStatus, githubRepositories }: ScreenProps) {
         <div><p className="eyebrow">AUTHORIZED REPOSITORIES</p><h2>Repositories</h2></div>
         {githubRepositories.length > 0 && <span className="subtle-count">{githubRepositories.length} total</span>}
       </div>
-      {githubRepositories.length ? (
+      {githubLoading ? (
+        <p className="loading-state" role="status">Loading authorized repositories…</p>
+      ) : githubRepositories.length ? (
         <div className="github-layout">
           <div className="github-list">
             {githubRepositories.map((repository) => (
@@ -777,6 +897,248 @@ function GitHubScreen({ githubStatus, githubRepositories }: ScreenProps) {
         </div>
       ) : <EmptyState title="No repositories available" text="Connect GitHub through the local CLI and verify repository access. DEVFORGE will only list repositories visible to the authenticated account." />}
     </section>
+  </>;
+}
+
+function ProjectsScreen({ workspaces, githubRepositories, repositoryAssociations }: ScreenProps) {
+  return <>
+    <PageHeading eyebrow="PROJECTS & REPOSITORIES" title="Projects" description="Workspace and repository associations reported by the backend." />
+    {repositoryAssociations.length ? (
+      <section className="section-block">
+        <div className="github-layout">
+          {repositoryAssociations.map((association) => (
+            <article className="panel" key={association.id}>
+              <p className="eyebrow">ASSOCIATED REPOSITORY</p>
+              <h2>{association.full_name}</h2>
+              <p className="github-account">
+                Workspace: {workspaces.find((item) => item.id === association.workspace_id)?.name ?? "Unknown"} · {association.branch}
+              </p>
+            </article>
+          ))}
+        </div>
+      </section>
+    ) : <EmptyState title="No repository associations" text="Repository discovery is read-only until a repository is deliberately associated with a managed workspace." />}
+    {githubRepositories.length > 0 && (
+      <section className="section-block">
+        <div className="section-heading"><div><p className="eyebrow">GITHUB DISCOVERY</p><h2>Available repositories</h2></div><span className="subtle-count">{githubRepositories.length} total</span></div>
+        <div className="github-list">{githubRepositories.slice(0, 12).map((repository) => (
+          <article className="github-repository" key={repository.full_name}>
+            <span><strong>{repository.full_name}</strong><small>{repository.private ? "Private" : "Public"} · default {repository.default_branch ?? "unknown"}</small></span>
+          </article>
+        ))}</div>
+      </section>
+    )}
+  </>;
+}
+
+function InvestigationsScreen({ investigations, workspaces, onRefresh }: ScreenProps) {
+  const [workspaceId, setWorkspaceId] = useState(workspaces[0]?.id ?? "");
+  const [title, setTitle] = useState("");
+  const [description, setDescription] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  async function create(event: React.FormEvent) {
+    event.preventDefault();
+    setBusy(true);
+    setError(null);
+    try {
+      await api.createInvestigation(workspaceId, title.trim(), description.trim());
+      setTitle("");
+      setDescription("");
+      onRefresh();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not create investigation.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return <>
+    <PageHeading eyebrow="INVESTIGATION WORKSPACE" title="Investigations" description="Persisted operator investigations with no invented agent activity." />
+    <section className="panel task-form">
+      <form onSubmit={(event) => void create(event)} className="task-form">
+        <label htmlFor="investigation-workspace">Workspace</label>
+        <select id="investigation-workspace" value={workspaceId} onChange={(event) => setWorkspaceId(event.target.value)} required>
+          {workspaces.map((workspace) => <option key={workspace.id} value={workspace.id}>{workspace.name}</option>)}
+        </select>
+        <label htmlFor="investigation-title">Title</label>
+        <input id="investigation-title" value={title} onChange={(event) => setTitle(event.target.value)} maxLength={200} required />
+        <label htmlFor="investigation-description">Description</label>
+        <textarea id="investigation-description" value={description} onChange={(event) => setDescription(event.target.value)} maxLength={10_000} rows={5} required />
+        <div className="form-footer"><span>Open investigations are persisted as operator records.</span><button className="button button-primary" disabled={busy || !title.trim() || !description.trim()}>Create investigation</button></div>
+        {error && <p className="form-error" role="alert">{error}</p>}
+      </form>
+    </section>
+    <section className="section-block">
+      {investigations.length ? <div className="workspace-grid">{investigations.map((investigation) => (
+        <article className="panel" key={investigation.id}>
+          <p className="eyebrow">{investigation.status}</p>
+          <h2>{investigation.title}</h2>
+          <p className="page-description">{investigation.description}</p>
+          <small className="task-id">Created {formatDate(investigation.created_at)}</small>
+        </article>
+      ))}</div> : <EmptyState title="No investigations" text="Create an investigation to persist a scoped operator record." />}
+    </section>
+  </>;
+}
+
+function AgentsScreen({ service }: ScreenProps) {
+  return <>
+    <PageHeading eyebrow="AGENT RUNTIME" title="AI Agents" description="Only the actual OpenHands runtime and worker are represented." />
+    <RuntimeCard service={service} />
+    <section className="panel info-panel">
+      <p className="eyebrow">PLANNED ACTIVITY</p>
+      <h2>Honest agent state</h2>
+      <p className="page-description">No additional autonomous agents are currently registered. OpenHands remains the primary coding-agent foundation; Browser Use remains deferred.</p>
+    </section>
+  </>;
+}
+
+function CodeChangesScreen({ selectedTask, selectedWorkspace, onNavigate }: ScreenProps) {
+  const [patches, setPatches] = useState<PatchRevision[]>([]);
+  const [error, setError] = useState<string | null>(null);
+  const [busyId, setBusyId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!selectedTask) {
+      setPatches([]);
+      return;
+    }
+    api.patches(selectedTask.id).then(setPatches).catch((cause: unknown) =>
+      setError(cause instanceof Error ? cause.message : "Could not load patches."),
+    );
+  }, [selectedTask]);
+
+  async function decide(patchId: string, decision: "approved" | "rejected") {
+    setBusyId(patchId);
+    setError(null);
+    try {
+      const updated = await api.approvePatch(patchId, decision);
+      setPatches((items) => items.map((item) => item.id === updated.id ? updated : item));
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Approval could not be recorded.");
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  return <>
+    <PageHeading eyebrow="CODE REVIEW" title="Code Changes" description="Patch revisions are shown with their digest and approval state." />
+    {!selectedTask ? (
+      <EmptyState title="Select a task" text="Open a task first, then inspect its recorded patch revisions." action="Open task history" onClick={() => onNavigate("history")} />
+    ) : <>
+      <div className="runtime-banner">
+        <span className="banner-symbol" aria-hidden="true">i</span>
+        <div><strong>{selectedWorkspace?.name ?? "Selected workspace"}</strong><p>Task {selectedTask.id.slice(0, 8)} · Human approval is required before patch application.</p></div>
+      </div>
+      {error && <p className="form-error" role="alert">{error}</p>}
+      {patches.length ? patches.map((patch) => (
+        <section className="panel artifact-preview" key={patch.id}>
+          <div className="section-heading"><div><p className="eyebrow">PATCH {patch.sha256.slice(0, 12)}</p><h2>{patch.applied_status}</h2></div><StatusPill status={patch.approval_status} /></div>
+          <p className="github-account">Base: {patch.base_revision} · Digest: {patch.sha256}</p>
+          <pre>{patch.diff_text}</pre>
+          {patch.approval_status === "pending" && (
+            <div className="approval-actions">
+              <button className="button button-secondary" disabled={busyId === patch.id} onClick={() => void decide(patch.id, "rejected")}>Reject</button>
+              <button className="button button-primary" disabled={busyId === patch.id} onClick={() => void decide(patch.id, "approved")}>Approve exact patch</button>
+            </div>
+          )}
+          {patch.approval_status === "approved" && patch.applied_status === "not_applied" && (
+            <button className="button button-primary" disabled={busyId === patch.id} onClick={async () => {
+              setBusyId(patch.id);
+              setError(null);
+              try {
+                await api.applyPatch(patch.id);
+                const next = await api.patches(selectedTask.id);
+                setPatches(next);
+              } catch (cause) {
+                setError(cause instanceof Error ? cause.message : "Patch application could not be queued.");
+              } finally {
+                setBusyId(null);
+              }
+            }}>Apply in isolated workspace</button>
+          )}
+        </section>
+      )) : <EmptyState title="No patches recorded" text="No immutable patch revision is associated with this task." />}
+    </>}
+  </>;
+}
+
+function VerificationScreen({ selectedTask, onNavigate }: ScreenProps) {
+  const [results, setResults] = useState<VerificationResult[]>([]);
+  const [patches, setPatches] = useState<PatchRevision[]>([]);
+  const [command, setCommand] = useState("");
+  const [requestBusy, setRequestBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    setResults([]);
+    setPatches([]);
+    setError(null);
+    if (!selectedTask) return;
+    let active = true;
+    api.patches(selectedTask.id).then(async (patchList) => {
+      if (!active) return;
+      setPatches(patchList);
+      const lists = await Promise.all(
+        patchList.map((patch) => api.verifications(patch.id)),
+      );
+      if (active) setResults(lists.flat());
+    }).catch((cause: unknown) => {
+      if (active) setError(cause instanceof Error ? cause.message : "Could not load verification evidence.");
+    });
+    return () => { active = false; };
+  }, [selectedTask]);
+  return <>
+    <PageHeading eyebrow="VERIFICATION" title="Verification Results" description="Execution evidence is shown only when its trusted-worker provenance can be established." />
+    {!selectedTask ? <EmptyState title="Select a task" text="Open a task to inspect any recorded verification evidence." action="Open task history" onClick={() => onNavigate("history")} /> : <>
+      <section className="panel">
+        <p className="eyebrow">TASK {selectedTask.id.slice(0, 8)}</p>
+        <h2>{selectedTask.status}</h2>
+      </section>
+      {patches.map((patch) => (
+        <section className="panel" key={patch.id}>
+          <div className="section-heading">
+            <div><p className="eyebrow">PATCH</p><h2>{patch.applied_status}</h2></div>
+          </div>
+          <label htmlFor={`verification-command-${patch.id}`}>Verification command</label>
+          <input
+            id={`verification-command-${patch.id}`}
+            value={command}
+            onChange={(event) => setCommand(event.target.value)}
+            placeholder="pytest -q tests/test_example.py"
+          />
+          <div className="approval-actions">
+            <button
+              className="button button-primary"
+              disabled={requestBusy || !command.trim()}
+              onClick={async () => {
+                setRequestBusy(true);
+                setError(null);
+                try {
+                  await api.requestVerification(patch.id, command.trim());
+                  const lists = await Promise.all(patches.map((item) => api.verifications(item.id)));
+                  setResults(lists.flat());
+                } catch (cause) {
+                  setError(cause instanceof Error ? cause.message : "Verification could not be queued.");
+                } finally {
+                  setRequestBusy(false);
+                }
+              }}
+            >
+              {requestBusy ? "Queuing…" : "Run worker verification"}
+            </button>
+          </div>
+        </section>
+      ))}
+      {error && <p className="form-error" role="alert">{error}</p>}
+      {!error && results.length ? <section className="section-block">{results.map((result) => (
+        <article className="panel" key={result.id}>
+          <div className="section-heading"><div><p className="eyebrow">{result.status}</p><h2>{result.command}</h2></div><span className="subtle-count">Exit {result.exit_code ?? "N/A"}</span></div>
+          {result.output && <pre className="artifact-output">{result.output}</pre>}
+        </article>
+      ))}</section> : !error && <EmptyState title="No verification evidence" text="No trusted worker execution result is persisted for this task." />}
+    </>}
   </>;
 }
 

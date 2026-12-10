@@ -1,11 +1,42 @@
 # Test and audit evidence
 
-**As of:** 2026-11-09 (includes authenticated application-to-OpenHands acceptance)
+**As of:** 2026-12-06 (includes the latest responsive-navigation and API trust-boundary checks)
+
+## Latest continuation checks
 
 | Check | Command / source | Result | Interpretation |
 |---|---|---|---|
-| Recovery inventory | `find . -maxdepth 4 -type f -printf '%p\\t%s bytes\\n' \| sort` | Initial recovery found requirements DOCX files, README, and proposed docs under `docs/`; current tree also contains `backend/`, `frontend/`, `infra/openhands/`, and `scripts/dev.sh` | The initial no-code finding is historical. Current application execution evidence is recorded in “Current continuation acceptance” below. |
-| Git status/history | `git status --short --branch && git log -3 --oneline` | Failed: not a Git repository | No branch, worktree cleanliness, or history verified; no Git history assumed |
+| Backend suite | `cd backend && .venv/bin/pytest -ra` | 68 passed in 13.72s | Includes clone timeout, client-forged and previously persisted verification rejection, patch-application fail-closed, and immutable base-revision regressions |
+| Backend static checks | `cd backend && .venv/bin/ruff check devforge_api tests && .venv/bin/python -m compileall -q devforge_api tests` | Passed | Ruff and compileall passed |
+| Frontend unit tests | `cd frontend && npm run test` | 11 tests passed in 62.94s | The first run alongside backend tests hit a Vitest worker-startup timeout before tests ran; the standalone rerun passed. Root cause of the transient startup timeout is unconfirmed. |
+| Frontend static/build checks | `cd frontend && npm run typecheck && npm run lint && npm run build` | Typecheck, ESLint, and production build passed | Build output produced the optimized Vite bundle |
+| Browser viewports | `cd frontend && npm run test:e2e` | 3 Playwright tests passed: desktop, tablet, mobile; clean-start API and Vite servers started | Covers login, core workspace navigation, worker-unavailable behavior, GitHub navigation, viewport overflow, and visible labeled mobile navigation; does not prove all workflows or live integrations |
+| Mobile navigation regression | Mobile Playwright viewport assertion | Failed before CSS fix (`Workspaces` computed font size was `0px`); passed after responsive navigation update (`12px`) | Mobile destinations are now visible, labeled, and horizontally scrollable instead of an indistinguishable icon rail |
+| Development launcher worker decoupling | `backend/tests/test_dev_launcher.py` with an intentionally exiting worker executable | Passed | API and Vite start even when the OpenHands worker is unavailable |
+| Live browser startup | Live API at `127.0.0.1:18020`, Vite at `127.0.0.1:15183`, Playwright Chromium at 1440x900, 768x1024, 390x844 | Passed | API health returned 200 with `agent.available=false`; login reached the dashboard; no horizontal overflow or captured console errors |
+| Backend suite after launcher fix | `cd backend && .venv/bin/pytest -ra` | 69 passed in 11.96s | Includes the new development-launcher worker-independence regression |
+| Docker Compose validation | `docker compose config --quiet` | Passed | Compose syntax and resolved configuration validated |
+| Production npm dependency audit | `cd frontend && npm audit --omit=dev --audit-level=high` | 0 vulnerabilities | Production dependency audit only; does not establish license or runtime safety |
+| Phase 1/2 responsive browser suite | `cd frontend && npm run test:e2e` | 10 passed across 2 page tests × desktop/laptop/tablet/mobile/small-mobile | Every sidebar page, direct route behavior, workspace creation, worker-unavailable state, GitHub state, and unknown-route fallback were exercised |
+| Phase 1/2 unit routing regression | `cd frontend && npm test -- --run` | 13 passed | Includes direct `/github` route restoration and unknown-route rendering |
+| Live integrated browser journey | Playwright/browser automation against `http://127.0.0.1:15184/` | Passed | Authentication reached the dashboard; Workspaces, Projects, New task, Task history, Investigations, AI Agents, Artifacts, Approvals, Code Changes, Verification, GitHub, and Settings all rendered; unknown route rendered Page not found; no horizontal overflow |
+| Accessibility dependency | `@axe-core/playwright` added to frontend dev dependencies | 0 npm vulnerabilities | Automated axe audits run through existing Playwright setup |
+| Axe critical/serious audit | 20-test Playwright matrix: login, invalid password, and all 13 routes at 5 viewports | 20 passed | No critical or serious violations were reported |
+| Keyboard-only navigation | Playwright Tab/Enter test across desktop, laptop, tablet, mobile, and small mobile | 5 passed | Login, Sign in, Workspaces, and 12 subsequent routes were reached by keyboard |
+| Launcher occupied-port test | `backend/tests/test_dev_launcher.py::test_dev_launcher_reports_occupied_port` | Passed | An occupied API port produces a useful nonzero startup failure |
+| Launcher shutdown test | `test_dev_launcher_starts_api_and_frontend_when_worker_is_unavailable` | Passed | API and Vite ports are released after SIGTERM |
+| Clean launcher session | API `18300`, Vite `15186`, worker unavailable | Health and Vite readiness passed; shutdown released both ports | Frontend and API started independently of worker health |
+| Reported Bun failure investigation | Repository root `/mnt/d/DEVFORGE-AI`, current branch `main`, Bun `1.4.2`, Node `24.22.1`, npm `11.19.1`, Python `3.12.3` | The reported `3648 pass / 221 fail / 72 skip` lane was not configured or reproducible here | No Bun lockfile or test-lane script exists. CI uses pytest, Vitest, Playwright, npm, uv, and Docker. A direct `bun test` attempted Playwright and Vitest files with the wrong runner: 0 pass, 15 fail, 1 unhandled Playwright/Vitest runner error. These are not 221 DEVFORGE defects. |
+| GitHub live metadata verification | `gh repo view superscienceandtechagency/DEVFORGE-AI --json nameWithOwner,defaultBranchRef,visibility,url` | Passed | Public `main` repository metadata confirmed; no remote write performed |
+| Docker daemon and Compose validation | `docker version`; `docker compose config --quiet`; `docker compose ps` with test auth environment | Docker client/server `29.9.2`; Compose config passed; no Compose services were running | Live compose startup was not rerun in this investigation |
+| Visual screenshots | Playwright screenshot output | Refreshed desktop, tablet, and mobile Overview screenshots in `frontend/test-results/` | Manually inspected. Overview is legible at all three sizes; mobile navigation labels are visible. Screenshots are test artifacts, not tracked source files. |
+| Local Ollama availability | `curl --silent --show-error --max-time 3 --fail http://127.0.0.1:11434/api/tags` | Connection refused | A fresh OpenHands/Ollama task is blocked; previous successful live task records remain historical evidence |
+| Git baseline | `git status --short --branch && git --no-pager log -5 --oneline` | Rechecked after final verification; see current Git status in the delivery report | No commit or push was made |
+
+| Check | Command / source | Result | Interpretation |
+|---|---|---|---|
+| Recovery inventory | `find . -maxdepth 4 -type f -printf '%p\\t%s bytes\\n' \| sort` | Historical recovery found requirements DOCX files, README, and proposed docs; current tree contains `backend/`, `frontend/`, `infra/openhands/`, and `scripts/`. | Initial recovery findings are historical; current application execution evidence is recorded in “Current continuation acceptance” below. |
+| Git status/history | `git status --short --branch && git --no-pager log -5 --oneline` | Current checkout is `main...origin/main` at baseline `6e721ca`; working tree has uncommitted changes | Current status/history verified; no commit or push made |
 | Documentation links/files | Python `pathlib` check of all relative Markdown links and required architecture/tracking file paths | 20 Markdown files checked; 0 broken relative links; required files exist | Documentation structure is intact; this does not verify application behavior |
 | Architecture and provider decisions | User responses to architecture/runtime/provider clarifications | Architecture approved; local/self-hosted model selected; paid usage not authorized | MVP direction approved; current model is `qwen2.5-coder:7b` |
 | Windows Ollama API | Project-owner-supplied verification | Windows Ollama API reachable | Connectivity reported; no OpenHands task was run |
@@ -235,3 +266,65 @@ Documentation and installed-source inspection are research evidence, not proof t
 | Real GitHub read-only integration | Authenticated local FastAPI `/api/v1/github/status` and `/github/repositories`; local `gh` session | GitHub status reported connected for account `sdb-bd` with no token in the response. Repository discovery returned 98 repositories and preserved names/owner/default branch/privacy metadata. | This is read-only discovery only. Branch discovery endpoint exists, but remote write/clone/task-workspace integration is not implemented. |
 | Frontend route inventory | Source inspection of `frontend/src/App.tsx`; Playwright navigation evidence | Routes/screens observed: Overview, Workspaces, New task, Task history, Task detail, Artifacts, Approvals, GitHub, Settings. Authentication and offline states are handled as full-screen states. | No separate URL router exists; screens are state-based and browser deep-link routes are not implemented. Investigation and project screens are not present. |
 | CORE-001 concurrent claim and submission tests | ThreadPoolExecutor tests against real SQLite Store in disposable temporary directories | Concurrent idempotent submissions returned one task ID and one persisted task. Concurrent worker claims produced exactly one successful claim. | These are real SQLite concurrency tests, not mock-only assertions. |
+
+## Phase 3/4 continuation checks (2026-12-10)
+
+| Check | Command/evidence | Result | Remaining limitation |
+|---|---|---|---|
+| Current Compose services and health | `DEVFORGE_WEB_PORT=15193 docker compose ps`; API/frontend image rebuilds from the current worktree; Compose health endpoints | API, frontend, and OpenHands worker reported healthy; Ollama proxy was running. Compose config validated. Frontend and API routes returned HTTP 200. | Ollama proxy has no Docker healthcheck; it was independently queried from its container. |
+| Ollama through Docker proxy | Python `urllib` request to `http://127.0.0.1:11434/api/tags` inside the `ollama-proxy` container | Proxy responded and listed `qwen2.5-coder:7b`. | No new inference was run; prior WSL/Docker inference evidence remains in earlier rows. |
+| Same-task restart persistence | Authenticated retrieval of task `f73bf9d0-1a71-4712-b2dc-edea35d4b281` after the prior API/worker/frontend restart and subsequent API image rebuild | Same task remained `review`; all nine original events were present. Disposable workspace contained the two known task IDs (the successful task and the earlier timeout), with no duplicate. | No new task was submitted. |
+| Same-artifact integrity after restart | Authenticated artifact list and preview for `db8b0e0d-9d58-4bc3-8ae0-1506c1d93382`; independent SHA-256 calculation | Exact content `DEVFORGE_LIVE_TASK_OK`, size 21 bytes. Recomputed SHA-256 `ba38e58a0c63ac5718c97438dd1c4387b2da4e5c211c46229eb5d2e9f91f6664` matched stored metadata. Agent Server container from the task was removed. | Artifact persistence is verified for this task; broader restore/crash-boundary cases remain. |
+| Timeout and subsequent execution | Task `15b858c2-e064-412f-ae1e-93472971a9b3` and subsequent `f73bf9d0-1a71-4712-b2dc-edea35d4b281` event histories | First task persisted as `timed_out` after a real `file_editor.create` event. A later real task ran with the 600-second timeout and reached review with a verified artifact. | This confirms timeout handling and later successful execution, not live cancellation on the current stack. Existing historical live cancellation and worker-crash evidence remains recorded above. |
+| GitHub metadata and disposable clone | Host `gh repo view`, `gh api .../branches/main`, and `gh repo clone ... --depth 1` into a previously absent D-drive path | Public repo metadata and `main` branch were read; shallow clone completed at `6e721ca` and had a clean worktree. No remote writes occurred; the inspected disposable clone was removed. | In the rebuilt API container, `gh` is unavailable. `/api/v1/github/status` truthfully reports disconnected; repository/branch listings are empty and integrated clone cannot run. |
+| Current Compose frontend browser smoke | Playwright Chromium against `http://127.0.0.1:15193/` | Login passed and Overview plus all 12 sidebar destinations rendered against the rebuilt production frontend. | The API health model still reports only overall API status, worker-derived agent availability, and Browser Use deferred; frontend does not show separate database, Ollama, OpenHands, and agent-execution states. |
+| Backend regression and static checks | `backend/.venv/bin/python -m pytest -o addopts= backend/tests infra/openhands/tests -q`; Ruff; compileall | **88 passed, 1 skipped, 4 subtests passed**. Ruff and compileall passed. | — |
+| Frontend regression and quality gates | Vitest, typecheck, ESLint, production build, `npm audit --omit=dev --audit-level=high`, `npm audit --audit-level=critical` from `frontend/` | **14 tests passed**; typecheck, lint, build passed; both audits reported 0 vulnerabilities. | — |
+| Responsive Playwright and accessibility | `cd frontend && npm run test:e2e -- --project=desktop --project=tablet --project=mobile` (**12 passed**) plus `npm run test:e2e -- --project=laptop --project=small-mobile --output=test-results-additional-matrix-20261210` (**8 passed**) | **20 passed** across desktop/laptop/tablet/mobile/small-mobile, including axe critical/serious scans and keyboard-only login/navigation. | Does not establish manual screen-reader accessibility. |
+
+## Autonomous completion live evidence (2026-12-10)
+
+| Check | Evidence | Result |
+|---|---|---|
+| Fresh real task | Authenticated API task `49f7ac13-ee15-405b-af62-5f4e3ee1c721` in workspace `4fbf6582-dd6c-4caa-b2f4-e370af8598cb` | `queued` → `starting` → `running` → `review`; pinned Agent Server and OpenHands emitted real tool execution events. |
+| Fresh real artifact | Artifact `c2c33425-3422-4ce6-9c40-4b371a11c737`, `devforge_current_live.txt` | Exact content `DEVFORGE_CURRENT_LIVE_OK`, 24 bytes, SHA-256 `b4398da20d424d235050eebbccace733767bd4346102e4d1d85f0ed58f4632fe`, persisted metadata matched recomputation. |
+| Restart persistence | API/worker/frontend Compose restart and `docker compose up --wait` | Same task `49f7ac13-ee15-405b-af62-5f4e3ee1c721` remained `review` with nine events; same artifact remained retrievable with exact content and matching digest. |
+| Granular health | `/api/v1/health` after restart | Database available, Ollama available, OpenHands worker available, execution idle, GitHub unavailable without backend credentials, Browser Use deferred. |
+| Patch approval | Patch `c081d329-061b-44da-860d-a90bf6880806` | Authenticated actor `authenticated-local-operator`; approval state approved; application state applied; audit actor for application `trusted-worker`. |
+| Before patch verification | Worker verification command `python -c "assert open('hello.txt').read()=='hello\\n'"` before patch | Exit code `1`, status `FAIL`, real `AssertionError`. |
+| Patch application | Managed workspace `edbe7dc5-f47b-4205-b6eb-92602b17bcd9` | `hello.txt` changed from `old` to `hello`; `git apply --check` and `git apply` were executed by the worker. |
+| After patch verification | Same worker command after patch | Exit code `0`, status `PASS`, trusted-worker provenance, persisted duration and output. |
+| Verification persistence | Verification ID `73b2773e-db85-4e29-a0bd-d976cd967532` | Retrieved after restart and API rebuild through `/api/v1/patches/{patch_id}/verifications`; `source_actor=trusted-worker`. |
+| GitHub backend | Public branch REST/fallback and managed clone API | `main` branch returned; clone associated `superscienceandtechagency/DEVFORGE-AI` into managed workspace at commit `6e721ca` and clean worktree. Private repository authorization requires a backend-provided `GITHUB_TOKEN` or `GH_TOKEN`. |
+| Real browser verification | DEVFORGE frontend at `http://127.0.0.1:15193/`, real login and route navigation | Login succeeded after restart; Overview showed 0 active tasks and granular runtime cards; Code Changes showed `applied`; Verification showed PASS exit 0 and historical FAIL exit 1. |
+| Final Playwright | `cd frontend && npm run test:e2e` | 20 passed across desktop/laptop/tablet/mobile/small-mobile, including axe critical/serious and keyboard navigation. |
+| Final source gates | Backend pytest, Ruff, compileall, Vitest, typecheck, ESLint, build, npm audits, Compose config | 93 backend passed, 1 skipped, 4 subtests; 15 Vitest passed; all static/build/audit and Compose checks passed. |
+
+## README and frontend transformation (2026-12-10)
+
+| Check | Result | Evidence |
+|---|---|---|
+| Baseline | 15 Vitest tests and production build passed before UI redesign | Used as the implementation baseline |
+| README structure | Relative links and required sections passed | Hero, TOC, workflow, architecture, setup, Compose, API, testing, security, limitations, roadmap, and license present |
+| Design system | Central semantic tokens and reusable component rules documented | [DESIGN_SYSTEM.md](./DESIGN_SYSTEM.md) |
+| Redesigned frontend build | 15 Vitest, typecheck, lint, and production build passed | CSS and React UI compile successfully |
+| Responsive route matrix | 28 Playwright tests passed | 1920, 1440, 1280, 1024, 768, 390, and 360 viewports |
+| Accessibility | Axe critical/serious and keyboard navigation passed across all configured projects | No critical or serious violations reported |
+| Genuine screenshots | Existing running Playwright desktop/laptop/tablet/mobile assets retained | [frontend/test-results/](../frontend/test-results/) |
+
+## Final release audit (2026-12-10)
+
+| Check | Exact result | Release interpretation |
+|---|---|---|
+| Backend/worker suite | **95 passed, 1 skipped, 4 subtests passed** | Includes private GitHub askpass exposure and missing/permission-denied credential regressions |
+| Frontend unit suite | **15 passed** | Login, health, routing, patch, verification, and review-status logic covered |
+| Playwright matrix | **28 passed** across wide, desktop, laptop, tablet-landscape, tablet, mobile, and small-mobile | 1920, 1440, 1280, 1024, 768, 390, and 360; login, 13-route inventory, axe critical/serious, and keyboard navigation passed |
+| Development launcher shutdown | `backend/tests/test_dev_launcher.py` | Both API and Vite process groups release their ports after SIGTERM; occupied-port behavior passed |
+| Static/build gates | Ruff, compileall, TypeScript, ESLint, Vite build | Passed |
+| npm dependency audits | production and critical audit modes | 0 vulnerabilities |
+| Docker Compose | `docker compose config --quiet`; API/frontend/worker/Ollama proxy healthy | Compose startup and loopback frontend verified |
+| SQLite integrity | `PRAGMA integrity_check` and foreign key check | Valid |
+| Public GitHub | Public `main` branch discovery and clone live | Branch and clone verified; no remote write |
+| Private GitHub | No `GITHUB_TOKEN` or `GH_TOKEN` configured | Private auth, repository listing, permission-denied, and clone success are not claimed |
+| Secret scan | Tracked-file credential pattern scan plus environment presence check | No hardcoded credential/private-key pattern found in tracked source |
+| Browser Use | Architecture/documentation review | Explicitly deferred; no POC or working browser automation claim |

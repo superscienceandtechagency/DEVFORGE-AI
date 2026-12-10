@@ -22,10 +22,8 @@ export LLM_API_KEY="${LLM_API_KEY:-local-ollama}"
 export OPENHANDS_SUPPRESS_BANNER=1
 export OPENHANDS_SERVER_IMAGE="${OPENHANDS_SERVER_IMAGE:-ghcr.io/openhands/agent-server@sha256:72fb930d1a1a5395263241dd5996827f544cadf91fda6fa1e03c465110ceb043}"
 OPENHANDS_PYTHON="${DEVFORGE_OPENHANDS_PYTHON:-$HOME/.local/share/devforge-ai/openhands-venv/bin/python}"
-if [ ! -x "$OPENHANDS_PYTHON" ]; then
-  printf 'OpenHands SDK environment not found at %s; install infra/openhands/pyproject.toml first.\n' "$OPENHANDS_PYTHON" >&2
-  exit 1
-fi
+worker_pid=""
+worker_started=false
 
 for port in "$API_PORT" "$WEB_PORT"; do
   if ! python3 -c '
@@ -41,23 +39,43 @@ with socket.socket() as listener:
 done
 
 cd "$ROOT_DIR/backend"
-DEVFORGE_AUTH_PASSWORD="$AUTH_PASSWORD" uv run --no-sync uvicorn devforge_api.main:app --host 127.0.0.1 --port "$API_PORT" &
+DEVFORGE_AUTH_PASSWORD="$AUTH_PASSWORD" setsid --wait uv run --no-sync uvicorn devforge_api.main:app --host 127.0.0.1 --port "$API_PORT" &
 api_pid=$!
 cd "$ROOT_DIR"
-DEVFORGE_WORKER_ID="${DEVFORGE_WORKER_ID:-devforge-dev-worker}" \
-  PYTHONPATH="$ROOT_DIR/backend:$ROOT_DIR" \
-  "$OPENHANDS_PYTHON" "$ROOT_DIR/infra/openhands/worker.py" --poll-seconds 1 &
-worker_pid=$!
+if [ -x "$OPENHANDS_PYTHON" ]; then
+  DEVFORGE_WORKER_ID="${DEVFORGE_WORKER_ID:-devforge-dev-worker}" \
+    PYTHONPATH="$ROOT_DIR/backend:$ROOT_DIR" \
+    "$OPENHANDS_PYTHON" "$ROOT_DIR/infra/openhands/worker.py" --poll-seconds 1 &
+  worker_pid=$!
+  worker_started=true
+else
+  printf 'OpenHands SDK environment not found at %s; starting the UI without the worker.\n' "$OPENHANDS_PYTHON" >&2
+fi
 unset AUTH_PASSWORD DEVFORGE_AUTH_PASSWORD
 
 shutdown_api() {
   trap - EXIT INT TERM
-  if kill -0 "$worker_pid" 2>/dev/null; then
+  stop_process_group() {
+    local pid="$1"
+    if kill -0 "$pid" 2>/dev/null; then
+      kill -TERM "-$pid" 2>/dev/null || true
+      for _ in $(seq 1 20); do
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.1
+      done
+      kill -KILL "-$pid" 2>/dev/null || true
+    fi
+  }
+  if [ -n "${vite_pid:-}" ] && kill -0 "$vite_pid" 2>/dev/null; then
+    stop_process_group "$vite_pid"
+    wait "$vite_pid" 2>/dev/null || true
+  fi
+  if [ "$worker_started" = true ] && kill -0 "$worker_pid" 2>/dev/null; then
     kill "$worker_pid" 2>/dev/null || true
     wait "$worker_pid" 2>/dev/null || true
   fi
   if kill -0 "$api_pid" 2>/dev/null; then
-    kill "$api_pid" 2>/dev/null || true
+    stop_process_group "$api_pid"
     wait "$api_pid" 2>/dev/null || true
   fi
 }
@@ -70,18 +88,7 @@ for _ in $(seq 1 30); do
     printf '%s\n' "DEVFORGE API process exited before becoming ready." >&2
     exit 1
   fi
-  if ! kill -0 "$worker_pid" 2>/dev/null; then
-    wait "$worker_pid" || true
-    printf '%s\n' "DEVFORGE OpenHands worker exited before becoming ready." >&2
-    exit 1
-  fi
-  if python3 -c '
-import json
-from urllib.request import urlopen
-
-with urlopen(__import__("sys").argv[1], timeout=2) as response:
-    raise SystemExit(0 if json.load(response)["agent"]["available"] else 1)
-' "http://127.0.0.1:$API_PORT/api/v1/health"; then
+  if curl --silent --show-error --fail "http://127.0.0.1:$API_PORT/api/v1/health" >/dev/null 2>&1; then
     api_ready=true
     break
   fi
@@ -93,4 +100,44 @@ if [ "$api_ready" != true ]; then
 fi
 
 cd "$ROOT_DIR/frontend"
-npm run dev -- --host 127.0.0.1 --port "$WEB_PORT" --strictPort
+setsid --wait npm run dev -- --host 127.0.0.1 --port "$WEB_PORT" --strictPort &
+vite_pid=$!
+
+vite_ready=false
+for _ in $(seq 1 30); do
+  if ! kill -0 "$vite_pid" 2>/dev/null; then
+    wait "$vite_pid" || true
+    printf '%s\n' "DEVFORGE Vite process exited before becoming ready." >&2
+    exit 1
+  fi
+  if curl --silent --show-error --fail "http://127.0.0.1:$WEB_PORT/" >/dev/null 2>&1; then
+    vite_ready=true
+    break
+  fi
+  sleep 1
+done
+if [ "$vite_ready" != true ]; then
+  printf '%s\n' "DEVFORGE Vite did not become ready within 30 seconds." >&2
+  exit 1
+fi
+
+frontend_url="http://127.0.0.1:$WEB_PORT/"
+backend_url="http://127.0.0.1:$API_PORT"
+printf 'DEVFORGE frontend: %s\n' "$frontend_url"
+printf 'DEVFORGE backend:  %s/api/v1/health\n' "$backend_url"
+
+if [ "${DEVFORGE_NO_BROWSER:-0}" != "1" ]; then
+  browser_opener=""
+  if command -v wslview >/dev/null 2>&1; then
+    browser_opener="wslview"
+  elif command -v xdg-open >/dev/null 2>&1 && { [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ] || [ -n "${WSL_INTEROP:-}" ]; }; then
+    browser_opener="xdg-open"
+  fi
+  if [ -n "$browser_opener" ]; then
+    "$browser_opener" "$frontend_url" >/dev/null 2>&1 || printf 'Automatic browser launch was unavailable; open %s manually.\n' "$frontend_url"
+  else
+    printf 'No graphical browser opener detected; open %s manually.\n' "$frontend_url"
+  fi
+fi
+
+wait "$vite_pid"

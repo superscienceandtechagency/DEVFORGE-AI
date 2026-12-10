@@ -28,6 +28,11 @@ def test_health_reports_openhands_worker_unavailable(
         in response.json()["agent"]["reason"]
     )
     assert response.json()["browser_use"] == "deferred"
+    assert response.json()["database"]["status"] == "available"
+    assert response.json()["ollama"]["status"] in {"available", "unavailable"}
+    assert response.json()["openhands"]["status"] in {"available", "unavailable"}
+    assert response.json()["github"]["status"] in {"connected", "unavailable"}
+    assert response.json()["execution"]["status"] in {"idle", "active", "unknown"}
 
 
 def test_authentication_protects_api_and_logout_revokes_session(
@@ -495,7 +500,7 @@ def test_approval_decisions_are_persisted_audited_and_never_execute_actions(
     )
     assert decided.status_code == 200
     assert decided.json()["status"] == "approved"
-    assert decided.json()["decided_by"] == "local-user"
+    assert decided.json()["decided_by"] == "authenticated-local-operator"
     assert store.get_task(task["id"]).status is TaskStatus.REVIEW
     assert store.get_task(task["id"]).events[-1].kind == "approval_approved"
     audit_response = client.get(f"/api/v1/tasks/{task['id']}/audit")
@@ -514,7 +519,7 @@ def test_approval_decisions_are_persisted_audited_and_never_execute_actions(
         "approval_requested",
         "approval_approved",
     ]
-    assert {row["actor"] for row in audit} == {"local-user"}
+    assert {row["actor"] for row in audit} == {"authenticated-local-operator"}
     assert {row["result"] for row in audit} == {"recorded"}
 
 
@@ -573,7 +578,7 @@ def test_schema_migrations_are_versioned_and_idempotent(client: TestClient) -> N
                 "SELECT name FROM sqlite_master WHERE type = 'table'"
             )
         }
-    assert version == 9
+    assert version == 14
     assert {"approvals", "audit_events", "artifacts"} <= tables
     assert "auth_sessions" in tables
     assert "worker_heartbeats" in tables
@@ -599,7 +604,7 @@ def test_schema_v2_upgrade_adds_auth_sessions_without_losing_existing_tables(
                 "SELECT name FROM sqlite_master WHERE type = 'table'"
             )
         }
-    assert version == 9
+    assert version == 14
     expected_tables = {
         "workspaces",
         "tasks",
@@ -934,6 +939,427 @@ def test_github_status_is_honest_when_cli_is_unavailable(client: TestClient) -> 
     assert body["reason"]
 
 
+def test_github_missing_and_permission_denied_credentials_are_honest(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    monkeypatch.delenv("GH_TOKEN", raising=False)
+    monkeypatch.setattr("devforge_api.github.shutil.which", lambda _: None)
+    status = client.get("/api/v1/github/status")
+    assert status.status_code == 200
+    assert status.json()["connected"] is False
+    assert status.json()["login"] is None
+    assert "No authorized GitHub credential" in status.json()["reason"]
+
+    monkeypatch.setenv("GITHUB_TOKEN", "invalid-token")
+    monkeypatch.setattr(
+        "devforge_api.github._github_rest",
+        lambda *args, **kwargs: {"message": "Bad credentials"},
+    )
+    denied = client.get("/api/v1/github/status")
+    assert denied.status_code == 200
+    assert denied.json()["connected"] is False
+    assert denied.json()["login"] is None
+    assert "unavailable" in denied.json()["reason"].lower()
+
+
 def test_github_status_never_exposes_a_token(client: TestClient) -> None:
     response = client.get("/api/v1/github/status")
     assert "token" not in response.json()
+
+
+def test_github_status_uses_rest_when_cli_is_unavailable(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GITHUB_TOKEN", "test-token")
+    monkeypatch.setattr("devforge_api.github.shutil.which", lambda _: None)
+
+    def authenticated_user(
+        url: str,
+        headers: dict[str, str] | None = None,
+        timeout: int = 15,
+    ) -> dict[str, object]:
+        assert url == "https://api.github.com/user"
+        assert headers["Authorization"] == "Bearer test-token"
+        return {"login": "test-operator"}
+
+    monkeypatch.setattr("devforge_api.github._github_rest", authenticated_user)
+    response = client.get("/api/v1/github/status")
+    assert response.status_code == 200
+    assert response.json()["connected"] is True
+    assert response.json()["login"] == "test-operator"
+    assert "token" not in response.json()
+
+
+def test_github_private_clone_uses_askpass_and_never_puts_token_in_url(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import Mock
+
+    from devforge_api.github import clone_github_repository
+
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    monkeypatch.setenv("GH_TOKEN", "secret-gh-token")
+    monkeypatch.setattr(
+        "devforge_api.github.shutil.which",
+        lambda name: None if name == "gh" else "/usr/bin/git",
+    )
+    captured: dict[str, object] = {}
+
+    def fake_run(argv: list[str], **kwargs: object) -> object:
+        captured["argv"] = argv
+        captured["env"] = kwargs.get("env")
+        captured["timeout"] = kwargs.get("timeout")
+        target = Path(str(argv[-1]))
+        target.mkdir()
+        (target / ".git").mkdir()
+        return Mock(returncode=0)
+
+    monkeypatch.setattr("devforge_api.github.subprocess.run", fake_run)
+    clone_github_repository(
+        "private-owner",
+        "private-repo",
+        "main",
+        tmp_path / "private-repo",
+    )
+
+    argv = captured["argv"]
+    assert isinstance(argv, list)
+    assert "secret-gh-token" not in " ".join(argv)
+    assert all("secret-gh-token" not in str(value) for value in argv)
+    env = captured["env"]
+    assert isinstance(env, dict)
+    assert env["GITHUB_TOKEN"] == "secret-gh-token" or env["GH_TOKEN"] == "secret-gh-token"
+
+
+def test_github_clone_is_refused_for_unmanaged_or_untrusted_target(
+    client: TestClient,
+) -> None:
+    workspace = client.post(
+        "/api/v1/workspaces",
+        json={"name": "Clone safety"},
+    ).json()
+    response = client.post(
+        "/api/v1/github/repositories/agency/demo/clone",
+        json={"workspace_id": workspace["id"], "branch": "../outside"},
+    )
+    assert response.status_code == 422
+
+
+def test_github_clone_timeout_returns_gateway_timeout_without_association(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    workspace = client.post(
+        "/api/v1/workspaces",
+        json={"name": "Clone timeout"},
+    ).json()
+
+    def timeout_clone(owner: str, repo: str, branch: str, target: Path) -> None:
+        partial_clone = target
+        partial_clone.mkdir()
+        (partial_clone / "partial").write_text("incomplete", encoding="utf-8")
+        raise TimeoutError("Repository clone timed out")
+
+    monkeypatch.setattr("devforge_api.main.clone_github_repository", timeout_clone)
+    response = client.post(
+        "/api/v1/github/repositories/agency/demo/clone",
+        json={"workspace_id": workspace["id"], "branch": "main"},
+    )
+
+    assert response.status_code == 504
+    assert "timed out" in response.json()["detail"].lower()
+    assert client.get(
+        f"/api/v1/workspaces/{workspace['id']}/repositories"
+    ).json() == []
+    repositories = (
+        client.app.state.store.get_workspace_directory(UUID(workspace["id"]))
+        / "repositories"
+    )
+    assert list(repositories.iterdir()) == []
+
+
+def test_github_clone_command_timeout_is_reported_as_timeout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from subprocess import TimeoutExpired
+    from unittest.mock import Mock
+
+    from devforge_api.github import clone_github_repository
+
+    monkeypatch.setattr("devforge_api.github.shutil.which", lambda _: "/usr/bin/gh")
+    monkeypatch.setattr(
+        "devforge_api.github.subprocess.run",
+        Mock(side_effect=TimeoutExpired(["gh", "repo", "clone"], 300)),
+    )
+
+    with pytest.raises(TimeoutError, match="Repository clone timed out"):
+        clone_github_repository("agency", "demo", "main", tmp_path / "demo")
+
+
+def test_verification_result_is_persisted_for_patch(
+    client: TestClient,
+) -> None:
+    workspace = client.post(
+        "/api/v1/workspaces",
+        json={"name": "Verification workspace"},
+    ).json()
+    task = client.app.state.store.create_queued_task(
+        UUID(workspace["id"]),
+        "Run verification",
+    )
+    patch = client.app.state.store.create_patch(
+        task.id,
+        "HEAD",
+        "diff --git a/file.txt b/file.txt\n",
+    )
+    created = client.app.state.store.record_verification(
+        patch.id,
+        "PASS",
+        "git diff --check",
+        0,
+        "",
+    )
+    assert created.status == "PASS"
+    assert created.exit_code == 0
+
+
+def test_worker_recorded_verification_is_retrievable_through_api(
+    client: TestClient,
+) -> None:
+    workspace = client.post(
+        "/api/v1/workspaces",
+        json={"name": "Verification retrieval"},
+    ).json()
+    task = client.app.state.store.create_queued_task(
+        UUID(workspace["id"]),
+        "Verify real output",
+    )
+    patch = client.app.state.store.create_patch(
+        task.id,
+        "HEAD",
+        "diff --git a/file.txt b/file.txt\n",
+    )
+    client.app.state.store.record_verification(
+        patch.id,
+        "PASS",
+        "python -c \"print('ok')\"",
+        0,
+        "duration_seconds=0.01\nstdout: ok",
+        worker_id="trusted-test-worker",
+    )
+    response = client.get(f"/api/v1/patches/{patch.id}/verifications")
+    assert response.status_code == 200
+    assert response.json()[0]["status"] == "PASS"
+    assert response.json()[0]["exit_code"] == 0
+
+
+def test_repeated_patch_cannot_change_approved_base_revision(client: TestClient) -> None:
+    workspace = client.post(
+        "/api/v1/workspaces",
+        json={"name": "Immutable patch revision"},
+    ).json()
+    task = client.app.state.store.create_queued_task(
+        UUID(workspace["id"]),
+        "Create a patch",
+    )
+    diff_text = "diff --git a/file.txt b/file.txt\n"
+    patch = client.app.state.store.create_patch(task.id, "base-a", diff_text)
+    approved = client.app.state.store.approve_patch(patch.id, "approved")
+
+    with pytest.raises(ValueError, match="different base revision"):
+        client.app.state.store.create_patch(task.id, "base-b", diff_text)
+
+    unchanged = client.app.state.store.get_patch(patch.id)
+    assert unchanged.base_revision == "base-a"
+    assert unchanged.approval_status == approved.approval_status == "approved"
+
+
+def test_client_cannot_submit_unverified_pass_result(client: TestClient) -> None:
+    workspace = client.post(
+        "/api/v1/workspaces",
+        json={"name": "Untrusted verification"},
+    ).json()
+    task = client.app.state.store.create_queued_task(
+        UUID(workspace["id"]),
+        "Run verification",
+    )
+    patch = client.app.state.store.create_patch(
+        task.id,
+        "HEAD",
+        "diff --git a/file.txt b/file.txt\n",
+    )
+
+    response = client.post(
+        f"/api/v1/patches/{patch.id}/verifications",
+        json={
+            "status": "PASS",
+            "command": "echo forged",
+            "exit_code": 0,
+            "output": "passed",
+        },
+    )
+
+    assert response.status_code == 503
+    assert "trusted worker" in response.json()["detail"].lower()
+    assert client.get(f"/api/v1/patches/{patch.id}/verifications").json() == []
+
+
+def test_untrusted_persisted_verification_is_not_exposed_as_evidence(
+    client: TestClient,
+) -> None:
+    workspace = client.post(
+        "/api/v1/workspaces",
+        json={"name": "Untrusted stored verification"},
+    ).json()
+    task = client.app.state.store.create_queued_task(
+        UUID(workspace["id"]),
+        "Run verification",
+    )
+    patch = client.app.state.store.create_patch(
+        task.id,
+        "HEAD",
+        "diff --git a/file.txt b/file.txt\n",
+    )
+    client.app.state.store.record_verification(
+        patch.id,
+        "PASS",
+        "echo forged",
+        0,
+        "passed",
+    )
+
+    response = client.get(f"/api/v1/patches/{patch.id}/verifications")
+
+    assert response.status_code == 503
+    assert "cannot be trusted" in response.json()["detail"].lower()
+
+
+def test_investigation_lifecycle_is_persisted(client: TestClient) -> None:
+    workspace = client.post(
+        "/api/v1/workspaces",
+        json={"name": "Investigation workspace"},
+    ).json()
+    created = client.post(
+        "/api/v1/investigations",
+        json={
+            "workspace_id": workspace["id"],
+            "title": "Inspect agent timeout",
+            "description": "Determine whether Ollama is reachable",
+        },
+    )
+    assert created.status_code == 201
+    investigation = created.json()
+    assert investigation["status"] == "open"
+
+    listed = client.get(
+        "/api/v1/investigations",
+        params={"workspace_id": workspace["id"]},
+    )
+    assert listed.status_code == 200
+    assert listed.json()[0]["id"] == investigation["id"]
+
+
+def test_repository_association_is_persisted(client: TestClient) -> None:
+    workspace = client.post(
+        "/api/v1/workspaces",
+        json={"name": "Repository workspace"},
+    ).json()
+    response = client.post(
+        f"/api/v1/workspaces/{workspace['id']}/repositories",
+        json={
+            "full_name": "agency/demo",
+            "default_branch": "main",
+            "branch": "main",
+        },
+    )
+    assert response.status_code == 201
+    associated = response.json()
+    assert associated["workspace_id"] == workspace["id"]
+    assert associated["full_name"] == "agency/demo"
+
+
+def test_patch_requires_digest_bound_approval_before_application(client: TestClient) -> None:
+    workspace = client.post(
+        "/api/v1/workspaces",
+        json={"name": "Patch workspace"},
+    ).json()
+    task = client.app.state.store.create_queued_task(
+        UUID(workspace["id"]),
+        "Create a patch",
+    )
+    created = client.post(
+        f"/api/v1/tasks/{task.id}/patches",
+        json={
+            "base_revision": "HEAD",
+            "diff_text": "diff --git a/demo.txt b/demo.txt\n"
+            "--- a/demo.txt\n"
+            "+++ b/demo.txt\n"
+            "@@ -0,0 +1 @@\n"
+            "+verified\n",
+        },
+    )
+    assert created.status_code == 201
+    patch = created.json()
+    assert patch["approval_status"] == "pending"
+
+    apply = client.post(f"/api/v1/patches/{patch['id']}/apply")
+    assert apply.status_code == 409
+    assert "approval" in apply.json()["detail"].lower()
+
+
+def test_worker_verification_request_is_queued_not_claimed_by_api(
+    client: TestClient,
+) -> None:
+    workspace = client.post(
+        "/api/v1/workspaces",
+        json={"name": "Verification request"},
+    ).json()
+    task = client.app.state.store.create_queued_task(
+        UUID(workspace["id"]),
+        "Create a verifiable patch",
+    )
+    patch = client.app.state.store.create_patch(
+        task.id,
+        "HEAD",
+        "diff --git a/demo.txt b/demo.txt\n",
+    )
+    response = client.post(
+        f"/api/v1/patches/{patch.id}/verifications/request",
+        json={"command": "pytest -q test_demo.py"},
+    )
+    assert response.status_code == 202
+    assert response.json()["status"] == "pending"
+    assert response.json()["command"] == "pytest -q test_demo.py"
+
+
+def test_approved_patch_application_fails_closed_without_isolated_worker(
+    client: TestClient,
+) -> None:
+    workspace = client.post(
+        "/api/v1/workspaces",
+        json={"name": "Isolated patch application"},
+    ).json()
+    task = client.app.state.store.create_queued_task(
+        UUID(workspace["id"]),
+        "Create a patch",
+    )
+    patch = client.app.state.store.create_patch(
+        task.id,
+        "HEAD",
+        "diff --git a/demo.txt b/demo.txt\n",
+    )
+    approved = client.post(
+        f"/api/v1/patches/{patch.id}/approval",
+        json={"decision": "approved"},
+    )
+    assert approved.status_code == 200
+
+    response = client.post(f"/api/v1/patches/{patch.id}/apply")
+    assert response.status_code == 202
+    assert response.json()["applied_status"] == "worker_pending"
+    assert client.app.state.store.get_patch(patch.id).applied_status == "worker_pending"

@@ -279,6 +279,87 @@ class CollectOutputsTests(unittest.TestCase):
                 worker_module.AGENT_SERVER_STARTUP_TIMEOUT_SECONDS,
             )
 
+
+class PatchAndVerificationTests(unittest.TestCase):
+    def test_worker_applies_approved_patch_in_managed_workspace(self) -> None:
+        import subprocess
+
+        with TemporaryDirectory(prefix="devforge-patch-worker-") as directory:
+            root = Path(directory)
+            store = Store(
+                root / "data",
+                root / "data/devforge.sqlite3",
+                root / "data/workspaces",
+            )
+            store.initialize()
+            workspace = store.create_workspace("Patch test")
+            task = store.create_queued_task(
+                workspace.id,
+                "Add a hello file",
+            )
+            patch = store.create_patch(
+                task.id,
+                "HEAD",
+                "diff --git a/hello.txt b/hello.txt\n"
+                "--- a/hello.txt\n"
+                "+++ b/hello.txt\n"
+                "@@ -1 +1 @@\n"
+                "-old\n"
+                "+hello\n",
+            )
+            store.approve_patch(str(patch.id), "approved")
+            store.apply_patch(patch.id)
+
+            target = store.get_workspace_directory(workspace.id)
+            subprocess.run(
+                ["git", "-C", str(target), "init", "-q"],
+                check=True,
+            )
+            (target / "hello.txt").write_text("old\n", encoding="utf-8")
+            worker = object.__new__(OpenHandsWorker)
+            worker.store = store
+            worker.worker_id = "trusted-patch-worker"
+            worker._process_approved_patch_application()
+
+            applied = store.get_patch(patch.id)
+            self.assertEqual(applied.applied_status, "applied")
+            self.assertEqual(
+                (target / "hello.txt").read_text(encoding="utf-8"),
+                "hello\n",
+            )
+
+    def test_worker_records_real_verification_exit_and_output(self) -> None:
+
+        with TemporaryDirectory(prefix="devforge-verification-worker-") as directory:
+            root = Path(directory)
+            store = Store(
+                root / "data",
+                root / "data/devforge.sqlite3",
+                root / "data/workspaces",
+            )
+            store.initialize()
+            workspace = store.create_workspace("Verification test")
+            task = store.create_queued_task(
+                workspace.id,
+                "Run verification",
+            )
+            patch = store.create_patch(task.id, "HEAD", "diff --git a/demo.txt b/demo.txt\n")
+            store.create_verification_request(
+                patch.id,
+                "python -c \"print('verification-ok')\"",
+            )
+
+            worker = object.__new__(OpenHandsWorker)
+            worker.store = store
+            worker.worker_id = "trusted-verification-worker"
+            worker._process_verification_requests()
+
+            results = store.list_verifications(patch.id)
+            self.assertEqual(len(results), 1)
+            self.assertEqual(results[0].status, "PASS")
+            self.assertEqual(results[0].exit_code, 0)
+            self.assertIn("verification-ok", results[0].output or "")
+
     def test_existing_agent_server_api_key_is_preserved(self) -> None:
         with patch.dict(
             "os.environ",

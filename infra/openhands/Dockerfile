@@ -11,7 +11,10 @@ ENV UV_COMPILE_BYTECODE=1 \
     DEVFORGE_DATA_DIR=/data
 
 WORKDIR /app
-RUN pip install --no-cache-dir uv==0.12.19
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends git \
+    && rm -rf /var/lib/apt/lists/* \
+    && pip install --no-cache-dir uv==0.12.19
 COPY --from=docker-cli /usr/local/bin/docker /usr/local/bin/docker
 RUN docker --version
 COPY infra/openhands/pyproject.toml infra/openhands/uv.lock /app/openhands/
